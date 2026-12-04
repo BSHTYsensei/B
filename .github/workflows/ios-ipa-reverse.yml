@@ -333,6 +333,13 @@ jobs:
             [[ -n "$archs" ]] || archs='arm64'
             for arch in $archs; do
               safe_arch="$(printf '%s' "$arch" | tr -cd 'A-Za-z0-9_-')"
+              # radare2 必须读取当前架构的 thin Mach-O，避免 fat binary 的默认切片导致地址错配。
+              thin_dir="$WORK_DIR/thin_macho/$safe_name"
+              thin_binary="$thin_dir/$safe_arch"
+              mkdir -p "$thin_dir"
+              if [[ ! -s "$thin_binary" ]]; then
+                lipo -thin "$arch" "$binary" -output "$thin_binary"
+              fi
               otool -arch "$arch" -hv "$binary" > "$out/header_${safe_arch}.txt" 2>&1 || true
               otool -arch "$arch" -l "$binary" > "$out/load_commands_${safe_arch}.txt" 2>&1 || true
               nm -arch "$arch" -m "$binary" > "$out/nm_${safe_arch}.txt" 2>&1 || true
@@ -352,8 +359,14 @@ jobs:
               ipsw swift-dump "$binary" --arch "$arch" --demangle --extra --headers --output "$swift_dir/headers_${safe_arch}" \
                 > "$swift_dir/swift_dump_${safe_arch}.txt" 2>&1 || true
 
-              r2 -q -A -c 'iI; afl; axt' "$binary" \
+              r2 -q -A -c 'iI; afl; axt' "$thin_binary" \
                 > "$out/radare2_${safe_arch}.txt" 2>&1 || true
+              # 结构化函数清单：包含地址、大小、基本块、指令数、交叉引用/调用引用（若 r2 可识别）。
+              r2 -q -A -c 'aflj' "$thin_binary" \
+                > "$out/functions_${safe_arch}.json" 2> "$out/functions_${safe_arch}.stderr.txt" || true
+              # 字符串清单用于将界面文案与功能候选关联；不把字符串本身当作行为证明。
+              r2 -q -A -c 'izzj' "$thin_binary" \
+                > "$out/strings_${safe_arch}.json" 2> "$out/strings_${safe_arch}.stderr.txt" || true
 
               # ipsw macho disass 支持 ARM64；其它架构保留符号/元数据，不尝试错误反汇编。
               if [[ "$FULL_DISASSEMBLY" == 'true' && ( "$arch" == 'arm64' || "$arch" == 'arm64e' ) ]]; then
@@ -508,6 +521,884 @@ jobs:
           (root / 'ui_analysis' / 'ui_static_map.md').write_text('\n'.join(md), encoding='utf-8')
           PY
 
+      - name: Build function-level pseudocode and feature implementation map
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$ANALYSIS_DIR/function_analysis"
+          "$PYTHON" - "$APP_DIR" "$ANALYSIS_DIR" "$WORK_DIR" <<'PY'
+          import csv, json, pathlib, re, subprocess, sys
+          from collections import defaultdict
+
+          app, root, work = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
+          out_root = root / 'function_analysis'
+          out_root.mkdir(parents=True, exist_ok=True)
+
+          # 这些分类器只根据符号/方法名/界面文案生成候选，不代表已经验证了功能。
+          FEATURE_RULES = {
+              '导入': (r'import|openDocument|fileImporter|documentPicker|loadFile|readFile|decode|导入|选择文件|读取文件',
+                      '''伪代码框架（名称线索推断，需核对反编译函数）：
+          1. 接收用户选择的 URL / 文件标识；
+          2. 检查文件类型、可访问性和必要的安全作用域；
+          3. 读取数据并执行解析/解码；
+          4. 校验解析结果，转换为 App 内部模型；
+          5. 写入持久层并更新界面状态；
+          6. 对取消、权限失败、格式错误和写入失败分别返回错误状态。'''),
+              '导出': (r'export|saveTo|writeFile|documentExport|share|activityView|导出|分享|输出',
+                      '''伪代码框架（名称线索推断，需核对反编译函数）：
+          1. 获取当前选中对象或待导出数据；
+          2. 将内部模型序列化为目标格式；
+          3. 写入临时文件并检查写入结果；
+          4. 调起系统文档导出/分享界面；
+          5. 在完成、取消或失败后清理临时资源并更新状态。'''),
+              '删除': (r'delete|remove|erase|trash|uninstall|删除|移除|卸载',
+                      '''伪代码框架（名称线索推断，需核对反编译函数）：
+          1. 读取待删除对象及其标识；
+          2. 检查对象是否存在、是否允许删除；
+          3. 按 UI 设计请求确认（若存在确认弹窗）；
+          4. 调用仓储层/文件系统删除目标；
+          5. 处理关联数据与缓存；
+          6. 刷新列表或发布删除结果，并呈现失败原因。'''),
+              '保存': (r'save|persist|store|write|update|commit|保存|存储|写入|更新',
+                      '''伪代码框架（名称线索推断，需核对反编译函数）：
+          1. 收集界面输入并执行字段校验；
+          2. 构造或更新领域模型；
+          3. 调用数据仓储/偏好设置层提交变更；
+          4. 检查持久化结果；
+          5. 更新内存状态、界面提示和必要的缓存。'''),
+              '搜索': (r'search|filter|query|predicate|fetchResults|搜索|筛选|查询',
+                      '''伪代码框架（名称线索推断，需核对反编译函数）：
+          1. 接收查询文本或筛选条件；
+          2. 规范化输入（空白、大小写、非法条件）；
+          3. 从内存集合或数据仓储执行过滤/查询；
+          4. 按相关性或既定规则排序；
+          5. 发布结果、空结果和错误状态。'''),
+              '身份验证': (r'login|logout|auth|credential|token|keychain|signIn|signOut|登录|退出登录|认证|凭据',
+                      '''伪代码框架（名称线索推断，需核对反编译函数）：
+          1. 收集并校验凭据；
+          2. 调用认证服务或本地凭据验证；
+          3. 对异步结果区分成功、拒绝、网络错误和取消；
+          4. 将会话凭据写入适当的安全存储（若反编译证据显示使用）；
+          5. 更新登录状态并触发后续导航。'''),
+              '安装/部署': (r'install|installer|deploy|package|sign|provision|安装|部署|打包|签名',
+                      '''伪代码框架（名称线索推断，需核对反编译函数）：
+          1. 接收待处理包/目标对象；
+          2. 检查输入、版本、格式及运行环境条件；
+          3. 准备临时目录和所需元数据；
+          4. 调用系统框架或明确出现的安装/部署接口；
+          5. 监听任务结果并整理错误码；
+          6. 清理临时资源并更新任务状态。
+          注：只有发现对应系统 API 或调用链时，才可确认具体安装机制。'''),
+              '媒体播放': (r'play|pause|resume|stop|seek|AVPlayer|audio|video|player|播放|暂停|停止|媒体',
+                      '''伪代码框架（名称线索推断，需核对反编译函数）：
+          1. 解析媒体资源标识并创建/复用播放对象；
+          2. 配置播放项、音频会话和观察者（仅在存在相应证据时）；
+          3. 根据操作分支执行 play/pause/seek/stop；
+          4. 监听播放状态、时间和错误回调；
+          5. 同步进度与播放状态到界面。'''),
+              '设置': (r'setting|preferences|defaults|configuration|toggle|option|设置|偏好设置|开关|选项',
+                      '''伪代码框架（名称线索推断，需核对反编译函数）：
+          1. 读取当前设置值及默认值；
+          2. 接收控件变更并校验可用范围；
+          3. 写入偏好设置/配置存储；
+          4. 对需要即时生效的设置通知相关模块；
+          5. 在界面重新读取并显示最终状态。'''),
+              '网络请求': (r'URLSession|Alamofire|AFNetworking|HTTP|request|response|downloadTask|uploadTask|fetchRemote|Network|网络请求|网络|响应|上传|下载',
+                      '''伪代码框架（名称/API 线索推断，需核对反编译函数）：
+          1. 构造请求参数和请求对象；
+          2. 设置请求方法、必要头部和超时配置（以实际代码为准）；
+          3. 发起异步请求并处理回调/async-await 结果；
+          4. 校验状态码和响应数据，执行解码/模型映射；
+          5. 将成功、失败、取消和超时状态返回调用方。'''),
+              '权限处理': (r'Authorization|requestAccess|requestPermission|UsageDescription|PHPhotoLibrary|AVCapture|requestWhenInUse|requestAlways|CNContactStore|权限|授权|相册|相机|联系人',
+                      '''伪代码框架（系统 API 线索推断，需核对反编译函数）：
+          1. 查询当前授权状态；
+          2. 若状态未决定则发起系统授权请求；
+          3. 在异步回调中区分已授权、拒绝、受限和未知状态；
+          4. 仅在授权满足条件时继续访问对应资源；
+          5. 将拒绝状态映射为界面提示或设置页引导。'''),
+              '数据库/缓存': (r'CoreData|NSManagedObject|SQLite|GRDB|Realm|FMDatabase|database|repository|cache|fetchRequest|数据库|缓存|记录',
+                      '''伪代码框架（符号/API 线索推断，需核对反编译函数）：
+          1. 根据主键或查询条件构造读取请求；
+          2. 访问数据库/缓存层并处理事务边界；
+          3. 将记录映射为业务模型；
+          4. 对新增、更新和删除检查提交结果；
+          5. 在缓存失效或数据变更后通知上层刷新。'''),
+              '通知': (r'UNUserNotification|notification|addObserver|NotificationCenter|pushToken|APNs|通知|推送',
+                      '''伪代码框架（符号/API 线索推断，需核对反编译函数）：
+          1. 检查通知授权或注册状态；
+          2. 注册本地/远程通知并接收系统回调；
+          3. 解析通知内容和路由参数；
+          4. 根据 App 前台/后台状态选择展示或跳转；
+          5. 更新通知相关状态并避免重复处理。'''),
+              '支付': (r'SKPayment|StoreKit|purchase|transaction|receipt|Product\.purchase|Payment|支付|购买|订阅|收据',
+                      '''伪代码框架（符号/API 线索推断，需核对反编译函数）：
+          1. 读取商品标识并请求商品信息；
+          2. 检查购买能力和用户操作状态；
+          3. 发起支付并监听交易状态；
+          4. 校验交易/收据结果并处理恢复购买；
+          5. 更新权益状态并完成必要的交易收尾。
+          注：仅发现命名线索不足以证明支付已完成或收据校验方式。'''),
+              '剪贴板': (r'UIPasteboard|pasteboard|stringForPasteboard|copyToClipboard|clipboard|剪贴板|复制|粘贴',
+                      '''伪代码框架（系统 API 线索推断，需核对反编译函数）：
+          1. 读取当前目标内容或用户选择；
+          2. 按文本/URL/数据类型构造剪贴板内容；
+          3. 调用系统剪贴板读写接口；
+          4. 根据系统限制处理读取为空或写入失败；
+          5. 更新复制/粘贴操作反馈。'''),
+              '导航/页面': (r'ViewController|Coordinator|Router|Screen|Page|pushViewController|presentViewController|Navigation|页面|导航|返回|打开页面',
+                      '''推断检查点：识别路由入口、目标控制器构造、参数传递、push/present 调用和返回结果处理。只有实际伪代码/调用引用出现时才把步骤列为已观察行为。'''),
+              '应用生命周期': (r'applicationDidFinishLaunching|sceneDidBecomeActive|sceneWillEnterForeground|applicationWillTerminate|willResignActive|didBecomeActive|生命周期|启动初始化',
+                      '''检查启动入口、依赖初始化顺序、持久化状态恢复、观察者注册及前后台切换回调。'''),
+              '列表加载/刷新': (r'loadItems|reloadData|refresh|fetchNext|pagination|UITableView|UICollectionView|ListView|列表|刷新|分页|加载列表',
+                      '''检查数据请求入口、分页参数、加载状态、空态/错误态分支、数据源更新和 UI 刷新调用。'''),
+              '创建/编辑': (r'create|insert|newItem|edit|updateItem|saveChanges|添加|新建|创建|编辑|修改',
+                      '''检查表单输入、模型构造/修改、字段校验、持久化调用以及成功/失败后的界面状态。'''),
+              '表单校验': (r'validate|validation|isValid|shouldEnable|textFieldShould|正则|校验|验证输入|必填',
+                      '''检查逐字段条件、范围/格式检查、错误码或错误文案生成，以及校验失败时是否阻止提交。'''),
+              '文件访问/预览': (r'UIDocument|NSFileCoordinator|NSFileAccess|FileHandle|contentsOfFile|readData|QuickLook|QLPreview|文件访问|文件预览',
+                      '''检查 URL/文件句柄来源、文件协调/安全作用域、读取范围、格式识别、预览控制器及访问失败路径。'''),
+              '上传/下载': (r'upload|download|URLSessionUploadTask|URLSessionDownloadTask|resumeData|上传|下载|断点续传',
+                      '''检查任务创建、请求/文件参数、进度回调、取消/恢复、完成回调、临时文件落盘与错误分支。'''),
+              '加密/解密': (r'CCCrypt|SecKey|CryptoKit|CommonCrypto|AES|RSA|SHA256|HMAC|encrypt|decrypt|加密|解密|摘要',
+                      '''检查算法 API、输入输出缓冲区、密钥/IV 来源、数据长度与错误返回；不推断未出现的算法或密钥来源。'''),
+              '生物识别': (r'LAContext|evaluatePolicy|biometry|TouchID|FaceID|生物识别|面容|指纹',
+                      '''检查可用性判断、策略类型、异步授权回调、失败/取消分支及授权后续调用。'''),
+              '后台任务': (r'BGTaskScheduler|beginBackgroundTask|backgroundTask|BGProcessingTask|后台任务|后台刷新',
+                      '''检查任务注册标识、调度条件、执行入口、过期回调、完成标记和资源清理。'''),
+              '错误处理/重试': (r'retry|recover|NSError|localizedDescription|errorHandler|didFail|失败|重试|错误处理',
+                      '''检查错误来源、错误类型映射、重试条件/次数、退避策略（如有证据）及最终错误呈现。'''),
+              '深链/URL 路由': (r'openURL|continueUserActivity|URLComponents|URLScheme|universalLink|DeepLink|深链|URL 路由|通用链接',
+                      '''检查 URL 接收回调、scheme/host/path 解析、参数校验、目标页面映射和无效链接处理。'''),
+              '序列化/反序列化': (r'JSONEncoder|JSONDecoder|Codable|PropertyListEncoder|PropertyListDecoder|NSKeyedArchiver|NSKeyedUnarchiver|serialize|deserialize|序列化|反序列化',
+                      '''检查输入格式、解码模型、必需字段、兼容性默认值、编码输出和解析异常分支。'''),
+              '日志/分析': (r'OSLog|Logger|os_log|Analytics|trackEvent|MetricKit|Crashlytics|Sentry|埋点|日志|分析事件',
+                      '''检查事件名称、触发时机、属性构造、日志级别和错误记录；避免把日志调用推断为业务行为。'''),
+          }
+
+          def safe_name(value):
+              return re.sub(r'[^A-Za-z0-9._-]', '_', str(value))
+
+          def read_json(path):
+              try:
+                  raw = path.read_text(encoding='utf-8', errors='replace').strip()
+                  if not raw:
+                      return None
+                  try:
+                      return json.loads(raw)
+                  except Exception:
+                      # 某些工具版本会在 JSON 前后输出提示，只提取最外层数组/对象。
+                      for opener, closer in (('[', ']'), ('{', '}')):
+                          start, end = raw.find(opener), raw.rfind(closer)
+                          if start >= 0 and end > start:
+                              try:
+                                  return json.loads(raw[start:end + 1])
+                              except Exception:
+                                  pass
+              except OSError:
+                  pass
+              return None
+
+          def as_int(value):
+              if isinstance(value, int):
+                  return value
+              if isinstance(value, str):
+                  try:
+                      return int(value, 0)
+                  except Exception:
+                      try:
+                          return int(value)
+                      except Exception:
+                          return 0
+              return 0
+
+          def feature_categories(text):
+              value = str(text or '')
+              return [label for label, (pattern, _) in FEATURE_RULES.items()
+                      if re.search(pattern, value, re.I)]
+
+          def run_decompiler(binary, address):
+              # 使用 radare2 的 pdc 生成近似伪代码；不是源码恢复，也不保证每个架构/函数都能成功。
+              try:
+                  proc = subprocess.run(
+                      ['r2', '-q', '-A', '-c', f'pdc @ 0x{address:x}', str(binary)],
+                      capture_output=True, text=True, errors='replace', timeout=15
+                  )
+                  text = (proc.stdout or '').strip()
+                  if proc.stderr.strip():
+                      text += ('\n\n[stderr]\n' + proc.stderr.strip())
+                  return text[:24000], proc.returncode
+              except subprocess.TimeoutExpired:
+                  return '[伪代码生成超时；请在本地 Ghidra/IDA/radare2 中单独分析该地址。]', 124
+              except Exception as exc:
+                  return f'[伪代码生成失败：{exc}]', 1
+
+          all_functions, all_strings, feature_groups = [], [], defaultdict(list)
+          processed_binaries = 0
+          pseudocode_total = 0
+          per_binary_limit = 20
+          max_global_pseudocode = 180
+
+          for binary in sorted(p for p in app.rglob('*') if p.is_file()):
+              try:
+                  desc = subprocess.run(['file', '-b', str(binary)], capture_output=True, text=True, timeout=5).stdout
+              except Exception:
+                  continue
+              if 'Mach-O' not in desc:
+                  continue
+
+              relative = str(binary.relative_to(app))
+              binary_key = safe_name(relative)
+              binary_root = root / 'macho' / binary_key
+              try:
+                  arch_text = subprocess.run(['lipo', '-archs', str(binary)], capture_output=True, text=True, timeout=10).stdout.strip()
+                  arches = arch_text.split() if arch_text else ['arm64']
+              except Exception:
+                  arches = ['arm64']
+
+              for arch in arches:
+                  arch_key = safe_name(arch)
+                  fn_path = binary_root / f'functions_{arch_key}.json'
+                  string_path = binary_root / f'strings_{arch_key}.json'
+                  functions = read_json(fn_path)
+                  strings = read_json(string_path)
+                  if not isinstance(functions, list):
+                      functions = []
+                  if not isinstance(strings, list):
+                      strings = []
+
+                  arch_out = out_root / binary_key / arch_key
+                  arch_out.mkdir(parents=True, exist_ok=True)
+                  thin_binary = work / 'thin_macho' / binary_key / arch_key
+                  if not thin_binary.is_file():
+                      thin_binary.parent.mkdir(parents=True, exist_ok=True)
+                      thin_result = subprocess.run(
+                          ['lipo', '-thin', arch, str(binary), '-output', str(thin_binary)],
+                          capture_output=True, text=True, timeout=30
+                      )
+                      if thin_result.returncode != 0:
+                          thin_binary = binary
+                  normalized = []
+                  for f in functions:
+                      if not isinstance(f, dict):
+                          continue
+                      address = as_int(f.get('offset') or f.get('addr'))
+                      if not address:
+                          continue
+                      name = str(f.get('name') or f.get('realname') or f'function_{address:x}')
+                      row = {
+                          'binary': relative, 'arch': arch, 'address': f'0x{address:x}',
+                          'name': name, 'size': as_int(f.get('size')),
+                          'basic_blocks': as_int(f.get('nbbs')),
+                          'instructions': as_int(f.get('ninstr')),
+                          'signature': str(f.get('signature') or ''),
+                          'calling_convention': str(f.get('calltype') or f.get('cc') or ''),
+                          'callrefs': json.dumps(f.get('callrefs', []), ensure_ascii=False),
+                          'codexrefs': json.dumps(f.get('codexrefs', []), ensure_ascii=False),
+                          'datarefs': json.dumps(f.get('datarefs', []), ensure_ascii=False),
+                      }
+                      normalized.append((row, address, f))
+                      all_functions.append(row)
+
+                  string_addr_map = {}
+                  for item in strings:
+                      if isinstance(item, dict):
+                          val = item.get('string') or item.get('name') or ''
+                          if val:
+                              raw_addr = item.get('vaddr') or item.get('paddr') or ''
+                              all_strings.append({'binary': relative, 'arch': arch,
+                                                  'address': raw_addr,
+                                                  'string': str(val)[:500]})
+                              parsed_addr = as_int(raw_addr)
+                              if parsed_addr:
+                                  string_addr_map[parsed_addr] = str(val)[:500]
+
+                  def reference_address(ref):
+                      if isinstance(ref, dict):
+                          for key in ('addr', 'at', 'to', 'target', 'paddr', 'vaddr'):
+                              if ref.get(key) is not None:
+                                  value = as_int(ref.get(key))
+                                  if value:
+                                      return value
+                      return as_int(ref)
+
+                  for row, address, raw_func in normalized:
+                      # aflj 的 callrefs/codexrefs 保留原始引用数据；不猜测引用方向。
+                      # 真实直接调用目标将在后续逐函数 pdfj 指令分析中解析。
+                      call_targets = []
+                      data_strings = []
+                      for ref in raw_func.get('datarefs', []) or []:
+                          target = reference_address(ref)
+                          if target in string_addr_map:
+                              data_strings.append(f"0x{target:x} {string_addr_map[target]}")
+                      row['call_targets'] = '; '.join(dict.fromkeys(call_targets))
+                      row['string_refs'] = '; '.join(dict.fromkeys(data_strings))
+
+                  # 优先反编译具有业务动作/页面语义的符号；无符号时退化为体量较大的函数候选。
+                  scored = []
+                  for row, address, raw_func in normalized:
+                      name = row['name']
+                      evidence_text = ' '.join((name, row.get('call_targets', ''), row.get('string_refs', '')))
+                      cats = feature_categories(evidence_text)
+                      score = 12 * len(cats)
+                      if row.get('call_targets'):
+                          score += 2
+                      if row.get('string_refs'):
+                          score += 2
+                      if re.search(r'[-+]\[[^]]+\s+[^]]+\]', name):
+                          score += 4
+                      if name.startswith(('sym.', 'method.', '-[', '+[', '_$s', '$s')):
+                          score += 2
+                      if row['instructions'] >= 8:
+                          score += 1
+                      if row['size'] > 0 and row['size'] < 12000:
+                          score += 1
+                      if score > 0:
+                          scored.append((score, row, address, cats))
+
+                  if not scored:
+                      fallback = [x for x in normalized if 32 <= x[0]['size'] <= 12000]
+                      fallback.sort(key=lambda x: (x[0]['instructions'], x[0]['size']), reverse=True)
+                      scored = [(1, row, address, []) for row, address, _ in fallback[:10]]
+
+                  scored.sort(key=lambda x: (x[0], x[1]['instructions'], x[1]['size']), reverse=True)
+                  selected = scored[:per_binary_limit]
+                  index_rows = []
+                  for rank, (score, row, address, cats) in enumerate(selected, 1):
+                      if pseudocode_total >= max_global_pseudocode:
+                          break
+                      pseudo, rc = run_decompiler(thin_binary, address)
+                      pseudocode_total += 1
+                      file_name = f'{rank:03d}_{address:x}.md'
+                      (arch_out / file_name).write_text(
+                          f"# {row['name']}\n\n"
+                          f"- Binary: `{relative}`\n- Architecture: `{arch}`\n"
+                          f"- Address: `{row['address']}`\n- Size: {row['size']} bytes\n"
+                          f"- Basic blocks / instructions: {row['basic_blocks']} / {row['instructions']}\n"
+                          f"- Feature-name candidates: {', '.join(cats) if cats else 'unclassified'}\n"
+                          f"- Call references: `{row['callrefs']}`\n"
+                          f"- Code references: `{row['codexrefs']}`\n"
+                          f"- Data references: `{row['datarefs']}`\n"
+                          f"- Resolved call targets: `{row.get('call_targets', '')}`\n"
+                          f"- Referenced strings (when xrefs resolve): `{row.get('string_refs', '')}`\n"
+                          f"- Function signature (if present in radare2 metadata): `{raw_func.get('signature', '')}`\n"
+                          f"- Calling convention (if present): `{raw_func.get('calltype', '')}`\n"
+                          f"- radare2 pdc exit code: {rc}\n\n"
+                          "## Approximate decompiler output\n\n```text\n"
+                          f"{pseudo or '[pdc 未返回内容；请参考同目录函数清单和原始反汇编]'}\n``\n",
+                          encoding='utf-8')
+                      index_rows.append({
+                          'rank': rank, 'binary': relative, 'arch': arch,
+                          'name': row['name'], 'address': row['address'],
+                          'size': row['size'], 'instructions': row['instructions'],
+                          'features': ';'.join(cats), 'pseudocode_file': file_name,
+                          'pdc_exit_code': rc,
+                      })
+                      for cat in cats:
+                          feature_groups[cat].append((row, pseudo, relative, arch, file_name))
+
+                  with (arch_out / 'decompiled_function_index.csv').open('w', newline='', encoding='utf-8-sig') as f:
+                      writer = csv.DictWriter(f, fieldnames=['rank','binary','arch','name','address','size','instructions','features','pseudocode_file','pdc_exit_code'])
+                      writer.writeheader(); writer.writerows(index_rows)
+                  processed_binaries += 1
+
+          # 全函数索引：即使没有生成伪代码，也保留地址和复杂度指标供后续人工定位。
+          with (out_root / 'function_index.csv').open('w', newline='', encoding='utf-8-sig') as f:
+              fields = ['binary','arch','address','name','size','basic_blocks','instructions','signature','calling_convention','callrefs','codexrefs','datarefs','call_targets','string_refs']
+              writer = csv.DictWriter(f, fieldnames=fields); writer.writeheader(); writer.writerows(all_functions)
+          with (out_root / 'string_index.csv').open('w', newline='', encoding='utf-8-sig') as f:
+              fields = ['binary','arch','address','string']
+              writer = csv.DictWriter(f, fieldnames=fields); writer.writeheader(); writer.writerows(all_strings)
+
+          # 将既有静态方法候选和本地化文案也纳入功能索引，避免符号剥离时只剩 fcn. 地址。
+          name_only_features = defaultdict(list)
+          candidate_csvs = [root / 'feature_map.csv', root / 'ui_analysis' / 'interaction_candidates.csv']
+          for candidate_csv in candidate_csvs:
+              try:
+                  with candidate_csv.open(encoding='utf-8-sig', newline='') as f:
+                      for candidate in csv.DictReader(f):
+                          text_value = candidate.get('name') or candidate.get('method_or_symbol_candidate') or ''
+                          for cat in feature_categories(text_value):
+                              name_only_features[cat].append({
+                                  'candidate': str(text_value)[:300],
+                                  'evidence_file': candidate.get('evidence_file') or str(candidate_csv.relative_to(root)),
+                                  'confidence': candidate.get('confidence') or 'static symbol/name clue'
+                              })
+              except (OSError, ValueError):
+                  pass
+
+          def collect_text_values(value):
+              if isinstance(value, str):
+                  yield value
+              elif isinstance(value, dict):
+                  for nested in value.values():
+                      yield from collect_text_values(nested)
+              elif isinstance(value, list):
+                  for nested in value:
+                      yield from collect_text_values(nested)
+
+          localized_root = root / 'ui_analysis' / 'localized_text'
+          if localized_root.exists():
+              for localized_file in sorted(localized_root.glob('*.json')):
+                  localized_data = read_json(localized_file)
+                  if localized_data is None:
+                      continue
+                  for text_value in collect_text_values(localized_data):
+                      clean_text = re.sub(r'\s+', ' ', text_value).strip()
+                      if not clean_text or len(clean_text) > 240:
+                          continue
+                      for cat in feature_categories(clean_text):
+                          name_only_features[cat].append({
+                              'candidate': clean_text,
+                              'evidence_file': str(localized_file.relative_to(root)),
+                              'confidence': 'localized UI text clue; no function xref implied'
+                          })
+
+          # 为每种检测到的功能写出证据与近似实现。伪代码优先使用 pdc；通用流程骨架明确标注为推断。
+          md = [
+              '# Function-level / Feature-level Reverse Analysis', '',
+              '> 证据等级：函数伪代码来自 radare2 `pdc` 的近似反编译；初步功能类别由符号/方法名和已解析字符串匹配；直接调用关系以独立的 `pdfj` 指令分析为准。',
+              '> 反编译结果可能受优化、符号剥离、Swift ABI、间接调用和控制流混淆影响，不等同于原始 Swift/Objective-C 源码。', '',
+              '## 总览',
+              f'- 扫描到的 Mach-O / 架构单元：{processed_binaries}',
+              f'- 函数索引记录：{len(all_functions)}',
+              f'- 字符串索引记录：{len(all_strings)}',
+              f'- 已尝试生成 pdc 的函数：{pseudocode_total}（全局上限 {max_global_pseudocode}，每个二进制架构单元上限 {per_binary_limit}）',
+              '- 全量函数索引（保留原始引用，不猜测调用方向）：`function_analysis/function_index.csv`',
+              '- 二进制字符串索引：`function_analysis/string_index.csv`', '',
+              '## 按功能分类的实现线索', ''
+          ]
+          if not feature_groups:
+              md += ['未能从当前 Mach-O 函数名中识别出明确功能类别。请先检查 `function_index.csv`，并结合 `objc/`、`swift/` 与运行时调用栈定位入口。', '']
+          for cat, (pattern, template) in FEATURE_RULES.items():
+              entries = feature_groups.get(cat, [])
+              name_entries = name_only_features.get(cat, [])
+              if not entries and not name_entries:
+                  continue
+              md += [f'### {cat}', '', f'- 匹配规则：`{pattern}`', f'- 关联函数候选数：{len(entries)}', '', '#### 证据函数', '']
+              seen = set()
+              for row, pseudo, binary_rel, arch, file_name in entries:
+                  key = (row['name'], row['address'], binary_rel, arch)
+                  if key in seen:
+                      continue
+                  seen.add(key)
+                  md.append(f"- `{row['name']}` — `{binary_rel}` / `{arch}` / `{row['address']}`；详细伪代码：`function_analysis/{safe_name(binary_rel)}/{safe_name(arch)}/{file_name}`")
+              if name_entries:
+                  md += ['', '#### 无法直接绑定地址的名称/文案线索', '']
+                  seen_names = set()
+                  for candidate in name_entries:
+                      key = (candidate['candidate'], candidate['evidence_file'])
+                      if key in seen_names:
+                          continue
+                      seen_names.add(key)
+                      md.append(f"- `{candidate['candidate']}` — `{candidate['evidence_file']}`；{candidate['confidence']}")
+              md += ['', '#### 大致实现流程（推断模板，不能单独作为事实）', '', '```text', template, '```', '']
+
+          md += [
+              '## 阅读与验证方法', '',
+              '1. 先在 `function_index.csv` 按类名、方法名、指令数筛选入口函数。',
+              '2. 打开对应架构目录的 `decompiled_function_index.csv` 和 `NNN_<地址>.md`，查看 pdc 伪代码。',
+              '3. `function_index.csv` 中保留 radare2 原始 `callrefs` / `codexrefs` / `datarefs`；实际直接调用关系以 `callgraph_edges.csv` 的 `pdfj` 指令地址解析结果为准。',
+              '4. 如果函数被剥离符号，报告还会使用现有方法候选和本地化文案提供名称级线索，但不会伪装成已绑定的函数调用。',
+              '5. 每个 Mach-O 架构单元最多尝试反编译 20 个高优先级函数，全工作流最多尝试 180 个；完整函数索引仍会继续生成。',
+              '6. 将静态候选与 `ui_analysis/interaction_candidates.csv`、本地化文案、Frida 运行时点击调用栈进行交叉验证。',
+              '7. 对 SwiftUI 闭包、协议派发、async/await、泛型特化或 stripped binary，必要时转用 Ghidra/IDA 并在运行时观察。', '',
+              '## 结论限制', '',
+              '- 不能保证每个 UI 功能都对应一个独立函数；一个功能可能跨多个类/函数，一个函数也可能服务多个功能。',
+              '- 类名和方法名只能说明命名意图；没有调用关系或运行时证据时，不应断言按钮实际执行了该操作。',
+              '- `pdc` 是近似伪代码，无法恢复原始变量名、注释、完整类型信息或服务端逻辑。',
+              '- 若分析对象是加密/未解密的 Mach-O，函数清单和伪代码可能为空或不完整。', ''
+          ]
+          (out_root / 'FEATURE_PSEUDOCODE.md').write_text('\n'.join(md), encoding='utf-8')
+          print(f'Function index rows: {len(all_functions)}; pdc attempts: {pseudocode_total}; feature groups: {len(feature_groups)}')
+          PY
+
+      - name: Build per-function control-flow and feature implementation dossiers
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$PYTHON" - "$APP_DIR" "$ANALYSIS_DIR" "$WORK_DIR" <<'PY'
+          import csv, json, pathlib, re, subprocess, sys
+          from collections import defaultdict
+
+          app, root, work = map(pathlib.Path, sys.argv[1:4])
+          fa = root / 'function_analysis'
+          detail_root = fa / 'function_details'
+          detail_root.mkdir(parents=True, exist_ok=True)
+
+          RULES = {
+              '导入': r'import|openDocument|fileImporter|documentPicker|loadFile|readFile|decode|导入|选择文件|读取文件',
+              '导出': r'export|saveTo|writeFile|documentExport|share|activityView|导出|分享|输出',
+              '删除': r'delete|remove|erase|trash|uninstall|删除|移除|卸载',
+              '保存': r'save|persist|store|write|update|commit|保存|存储|写入|更新',
+              '搜索': r'search|filter|query|predicate|fetchResults|搜索|筛选|查询',
+              '身份验证': r'login|logout|auth|credential|token|keychain|signIn|signOut|登录|退出登录|认证|凭据',
+              '安装/部署': r'install|installer|deploy|package|sign|provision|安装|部署|打包|签名',
+              '媒体播放': r'play|pause|resume|stop|seek|AVPlayer|audio|video|player|播放|暂停|停止|媒体',
+              '设置': r'setting|preferences|defaults|configuration|toggle|option|设置|偏好设置|开关|选项',
+              '网络请求': r'URLSession|Alamofire|AFNetworking|HTTP|request|response|downloadTask|uploadTask|fetchRemote|Network|网络请求|网络|响应|上传|下载',
+              '权限处理': r'Authorization|requestAccess|requestPermission|UsageDescription|PHPhotoLibrary|AVCapture|requestWhenInUse|requestAlways|CNContactStore|权限|授权|相册|相机|联系人',
+              '数据库/缓存': r'CoreData|NSManagedObject|SQLite|GRDB|Realm|FMDatabase|database|repository|cache|fetchRequest|数据库|缓存|记录',
+              '通知': r'UNUserNotification|notification|addObserver|NotificationCenter|pushToken|APNs|通知|推送',
+              '支付': r'SKPayment|StoreKit|purchase|transaction|receipt|Product\.purchase|Payment|支付|购买|订阅|收据',
+              '剪贴板': r'UIPasteboard|pasteboard|stringForPasteboard|copyToClipboard|clipboard|剪贴板|复制|粘贴',
+              '导航/页面': r'ViewController|Coordinator|Router|Screen|Page|pushViewController|presentViewController|Navigation|页面|导航|返回|打开页面',
+              '应用生命周期': r'applicationDidFinishLaunching|sceneDidBecomeActive|sceneWillEnterForeground|applicationWillTerminate|willResignActive|didBecomeActive|生命周期|启动初始化',
+              '列表加载/刷新': r'loadItems|reloadData|refresh|fetchNext|pagination|UITableView|UICollectionView|ListView|列表|刷新|分页|加载列表',
+              '创建/编辑': r'create|insert|newItem|edit|updateItem|saveChanges|添加|新建|创建|编辑|修改',
+              '表单校验': r'validate|validation|isValid|shouldEnable|textFieldShould|正则|校验|验证输入|必填',
+              '文件访问/预览': r'UIDocument|NSFileCoordinator|NSFileAccess|FileHandle|contentsOfFile|readData|QuickLook|QLPreview|文件访问|文件预览',
+              '上传/下载': r'upload|download|URLSessionUploadTask|URLSessionDownloadTask|resumeData|上传|下载|断点续传',
+              '加密/解密': r'CCCrypt|SecKey|CryptoKit|CommonCrypto|AES|RSA|SHA256|HMAC|encrypt|decrypt|加密|解密|摘要',
+              '生物识别': r'LAContext|evaluatePolicy|biometry|TouchID|FaceID|生物识别|面容|指纹',
+              '后台任务': r'BGTaskScheduler|beginBackgroundTask|backgroundTask|BGProcessingTask|后台任务|后台刷新',
+              '错误处理/重试': r'retry|recover|NSError|localizedDescription|errorHandler|didFail|失败|重试|错误处理',
+              '深链/URL 路由': r'openURL|continueUserActivity|URLComponents|URLScheme|universalLink|DeepLink|深链|URL 路由|通用链接',
+              '序列化/反序列化': r'JSONEncoder|JSONDecoder|Codable|PropertyListEncoder|PropertyListDecoder|NSKeyedArchiver|NSKeyedUnarchiver|serialize|deserialize|序列化|反序列化',
+              '日志/分析': r'OSLog|Logger|os_log|Analytics|trackEvent|MetricKit|Crashlytics|Sentry|埋点|日志|分析事件',
+          }
+
+          def read_csv(path):
+              try:
+                  with path.open(encoding='utf-8-sig', newline='') as f:
+                      return list(csv.DictReader(f))
+              except OSError:
+                  return []
+
+          def write_csv(path, rows, fields):
+              path.parent.mkdir(parents=True, exist_ok=True)
+              with path.open('w', encoding='utf-8-sig', newline='') as f:
+                  w = csv.DictWriter(f, fieldnames=fields, extrasaction='ignore')
+                  w.writeheader(); w.writerows(rows)
+
+          def safe_name(value):
+              return re.sub(r'[^A-Za-z0-9._-]', '_', str(value))
+
+          def as_int(value):
+              if isinstance(value, bool): return int(value)
+              if isinstance(value, int): return value
+              if isinstance(value, str):
+                  try: return int(value, 0)
+                  except Exception:
+                      try: return int(value)
+                      except Exception: return 0
+              return 0
+
+          def hex_addr(value):
+              n = as_int(value)
+              return f'0x{n:x}' if n else ''
+
+          def parse_json_output(raw):
+              raw = (raw or '').strip()
+              if not raw: return None
+              try: return json.loads(raw)
+              except Exception:
+                  for opener, closer in (('[', ']'), ('{', '}')):
+                      start, end = raw.find(opener), raw.rfind(closer)
+                      if start >= 0 and end > start:
+                          try: return json.loads(raw[start:end + 1])
+                          except Exception: pass
+              return None
+
+          def r2_json(binary, command, timeout=15):
+              try:
+                  proc = subprocess.run(
+                      ['r2', '-q', '-A', '-c', command, str(binary)],
+                      capture_output=True, text=True, errors='replace', timeout=timeout
+                  )
+                  return parse_json_output(proc.stdout), proc.returncode, (proc.stderr or '')[-2000:]
+              except subprocess.TimeoutExpired:
+                  return None, 124, 'radare2 command timed out'
+              except Exception as exc:
+                  return None, 1, str(exc)
+
+          def extract_ops(value):
+              if isinstance(value, dict):
+                  ops = value.get('ops') or value.get('instructions') or []
+                  return ops if isinstance(ops, list) else []
+              if isinstance(value, list): return value
+              return []
+
+          def op_text(op):
+              if not isinstance(op, dict): return str(op)
+              return str(op.get('disasm') or op.get('opcode') or op.get('mnemonic') or '')
+
+          def address_text(value):
+              raw = value.get('offset', '') if isinstance(value, dict) else value
+              return hex_addr(raw) or str(raw)
+
+          function_rows = read_csv(fa / 'function_index.csv')
+          function_lookup = {}
+          for row in function_rows:
+              bkey = safe_name(row.get('binary',''))
+              akey = safe_name(row.get('arch',''))
+              addr = hex_addr(row.get('address',''))
+              if addr:
+                  function_lookup[(bkey, akey, addr)] = row
+
+          detail_limit = 180
+          selected_rows = []
+          for index_path in sorted(fa.glob('*/*/decompiled_function_index.csv')):
+              binary_key = index_path.parent.parent.name
+              arch_key = index_path.parent.name
+              for row in read_csv(index_path):
+                  row['_binary_key'] = binary_key
+                  row['_arch_key'] = arch_key
+                  row['_index_dir'] = str(index_path.parent)
+                  selected_rows.append(row)
+          selected_rows = selected_rows[:180]
+
+          # Pass 1: obtain each selected function's disassembly and direct call targets.
+          cached = {}
+          edges, incoming, outgoing = [], defaultdict(list), defaultdict(list)
+          detail_errors = []
+          for selected in selected_rows:
+              binary_key = selected['_binary_key']
+              arch_key = selected['_arch_key']
+              binary_rel = selected.get('binary','')
+              source_binary = app / binary_rel
+              thin = work / 'thin_macho' / binary_key / arch_key
+              if not thin.is_file() and source_binary.is_file():
+                  thin.parent.mkdir(parents=True, exist_ok=True)
+                  try:
+                      subprocess.run(
+                          ['lipo', '-thin', selected.get('arch',arch_key), str(source_binary), '-output', str(thin)],
+                          capture_output=True, text=True, timeout=30, check=True
+                      )
+                  except Exception:
+                      thin = source_binary
+              address = selected.get('address','')
+              addr_int = as_int(address)
+              if not addr_int:
+                  continue
+              pdf, pdf_rc, pdf_err = r2_json(thin, f'pdfj @ 0x{addr_int:x}')
+              ops = extract_ops(pdf)
+              calls, branches, returns, loads, stores = [], [], [], [], []
+              for op in ops:
+                  if not isinstance(op, dict): continue
+                  text = op_text(op)
+                  typ = str(op.get('type','')).upper()
+                  mnemonic = str(op.get('mnemonic','')).lower()
+                  item = {
+                      'address': address_text(op), 'type': typ, 'text': text,
+                      'jump': op.get('jump'), 'fail': op.get('fail')
+                  }
+                  if 'CALL' in typ or mnemonic in {'bl','blr','call','callq'} or re.search(r'\b(bl|blr|callq?)\b', text, re.I):
+                      calls.append(item)
+                  if 'JMP' in typ or 'CJMP' in typ or mnemonic.startswith(('b.','cbz','cbnz','tbz','tbnz')) or mnemonic in {'b','jmp','jz','jnz','je','jne'}:
+                      branches.append(item)
+                  if 'RET' in typ or mnemonic in {'ret','retq'}:
+                      returns.append(item)
+                  if mnemonic.startswith(('ldr','ldp','ldrb','ldrh','ldrsw','ldur','adrp','adr')):
+                      loads.append(item)
+                  if mnemonic.startswith(('str','stp','strb','strh','stur')):
+                      stores.append(item)
+
+              key = (binary_key, arch_key, hex_addr(address))
+              resolved_callees = []
+              external_calls = []
+              for call in calls:
+                  target_addr = hex_addr(call.get('jump'))
+                  callee = function_lookup.get((binary_key, arch_key, target_addr)) if target_addr else None
+                  if callee:
+                      edge = {
+                          'binary': binary_rel, 'arch': arch_key,
+                          'caller_address': hex_addr(address), 'caller': selected.get('name',''),
+                          'callee_address': target_addr, 'callee': callee.get('name',''),
+                          'call_site': call['address'], 'evidence': 'radare2 pdfj direct call instruction'
+                      }
+                      edges.append(edge)
+                      outgoing[key].append(edge)
+                      incoming[(binary_key, arch_key, target_addr)].append(edge)
+                      resolved_callees.append(f"{target_addr} {callee.get('name','')}")
+                  else:
+                      # 外部符号/间接调用保留指令文本；不伪称已解析到 App 内部函数。
+                      external_calls.append(f"{call['address']} {call['text']}")
+
+              cached[key] = {
+                  'ops': ops, 'calls': calls, 'branches': branches, 'returns': returns,
+                  'loads': loads, 'stores': stores, 'pdf_rc': pdf_rc, 'pdf_err': pdf_err,
+                  'resolved_callees': list(dict.fromkeys(resolved_callees)),
+                  'external_calls': list(dict.fromkeys(external_calls)),
+                  'selected': selected, 'binary_rel': binary_rel
+              }
+              if pdf_rc != 0 or not ops:
+                  detail_errors.append({'binary':binary_rel,'arch':arch_key,'address':hex_addr(address),
+                                        'pdfj_exit_code':pdf_rc,'stderr':pdf_err})
+
+          # Pass 2: write dossiers only after the complete direct-call graph is known.
+          detail_rows, feature_rows = [], []
+          for key, data in cached.items():
+              selected = data['selected']
+              binary_key, arch_key, address = key
+              binary_rel = data['binary_rel']
+              base = function_lookup.get(key, {})
+              callers = incoming.get(key, [])
+              callees = outgoing.get(key, [])
+              pdc_file = pathlib.Path(selected['_index_dir']) / (selected.get('pseudocode_file') or '')
+              pdc_text = pdc_file.read_text(encoding='utf-8', errors='replace') if pdc_file.is_file() else ''
+              pdc_match = re.search(r'## Approximate decompiler output\s*```text\s*(.*?)\s*```', pdc_text, re.S)
+              pdc_body = pdc_match.group(1).strip() if pdc_match else '[未找到已有 pdc 输出]'
+              direct_targets = '; '.join(data['resolved_callees'])
+              call_text = '; '.join(x['text'] for x in data['calls'])
+              string_refs = base.get('string_refs','')
+              feature_evidence = {
+                  'function-name': selected.get('name',''),
+                  'resolved-callee-symbols': direct_targets,
+                  'referenced-strings': string_refs,
+                  'call-instruction-text': call_text,
+                  'pdc-body': pdc_body
+              }
+              categories = [label for label, pattern in RULES.items()
+                            if any(text and re.search(pattern, text, re.I) for text in feature_evidence.values())]
+              rel_dir = pathlib.Path(binary_key) / arch_key
+              detail_path = detail_root / rel_dir / f'{as_int(address):x}.md'
+              detail_path.parent.mkdir(parents=True, exist_ok=True)
+
+              lines = [
+                  f"# {selected.get('name','unknown function')}", '',
+                  f"- Binary: `{binary_rel}`", f"- Architecture: `{arch_key}`",
+                  f"- Address: `{address}`", f"- Function size: `{base.get('size', selected.get('size',''))}` bytes",
+                  f"- Basic blocks / instructions: `{base.get('basic_blocks','')}` / `{selected.get('instructions','')}`",
+                  f"- Signature: `{base.get('signature','') or 'not recovered'}`",
+                  f"- Calling convention: `{base.get('calling_convention','') or 'not recovered'}`", '',
+                  '## Caller / callee evidence (direct calls decoded from `pdfj`)', '',
+                  f"- Resolved incoming direct calls: {len(callers)}",
+                  f"- Resolved outgoing direct calls: {len(callees)}", '',
+                  '### Callers', ''
+              ]
+              lines += [f"- `{x['caller']}` at `{x['caller_address']}`, callsite `{x['call_site']}`" for x in callers] or ['- No caller found among selected functions.']
+              lines += ['', '### Callees', '']
+              lines += [f"- `{x['callee']}` at `{x['callee_address']}`, callsite `{x['call_site']}`" for x in callees] or ['- No direct App-internal callee resolved.']
+              lines += ['', '## Control-flow facts extracted from `pdfj`', '',
+                        f"- Call instructions: {len(data['calls'])}",
+                        f"- Branch instructions: {len(data['branches'])}",
+                        f"- Return instructions: {len(data['returns'])}",
+                        f"- Load/address-generation instructions: {len(data['loads'])}",
+                        f"- Store instructions: {len(data['stores'])}",
+                        f"- `pdfj` exit code: {data['pdf_rc']}", '']
+              lines += ['### Branch sites', '']
+              lines += [f"- `{x['address']}`: `{x['text']}` -> jump `{hex_addr(x['jump']) or x['jump']}` / fall-through `{hex_addr(x['fail']) or x['fail']}`" for x in data['branches']] or ['- No branch instruction decoded.']
+              lines += ['', '### Call sites', '']
+              lines += [f"- `{x['address']}`: `{x['text']}` -> target `{hex_addr(x['jump']) or 'indirect/unresolved'}`" for x in data['calls']] or ['- No call instruction decoded.']
+              lines += ['', '### Unresolved/external calls', '']
+              lines += [f'- `{x}`' for x in data['external_calls']] or ['- No unresolved call text captured.']
+              lines += ['', '### Memory access instructions', '']
+              lines += [f"- LOAD `{x['address']}`: `{x['text']}`" for x in data['loads'][:100]]
+              lines += [f"- STORE `{x['address']}`: `{x['text']}`" for x in data['stores'][:100]]
+              if not data['loads'] and not data['stores']:
+                  lines.append('- No load/store instruction decoded.')
+              lines += ['', '## radare2 approximate pseudocode', '', '```text', pdc_body[:18000], '```', '',
+                        '## Full function disassembly', '', '```text']
+              lines += [f"{address_text(x)}: {op_text(x)}" for x in data['ops'][:600]]
+              lines += ['```', '', '## Static data evidence', '',
+                        f"- Direct App-internal call targets: `{direct_targets or 'none resolved'}`",
+                        f"- Referenced strings: `{string_refs or 'none resolved'}`", '',
+                        '> 直接调用目标来自指令中的 call/jump 地址；间接调用和外部符号可能无法静态解析。',
+                        '> 分支列表表示静态控制流，不代表一次具体运行已经执行这些分支。', '']
+              detail_path.write_text('\n'.join(lines), encoding='utf-8')
+
+              detail_rows.append({
+                  'binary': binary_rel, 'arch': arch_key, 'address': address,
+                  'name': selected.get('name',''), 'size': base.get('size', selected.get('size','')),
+                  'instructions': selected.get('instructions',''), 'call_count': len(data['calls']),
+                  'branch_count': len(data['branches']), 'return_count': len(data['returns']),
+                  'load_count': len(data['loads']), 'store_count': len(data['stores']),
+                  'incoming_direct_calls': len(callers), 'outgoing_direct_calls': len(callees),
+                  'categories': ';'.join(categories), 'direct_call_targets': direct_targets,
+                  'detail_file': str(detail_path.relative_to(fa))
+              })
+              for feature in categories:
+                  source_list = [label for label, text in feature_evidence.items()
+                                 if text and re.search(RULES[feature], text, re.I)]
+                  feature_rows.append({
+                      'feature': feature, 'binary': binary_rel, 'arch': arch_key,
+                      'function': selected.get('name',''), 'address': address,
+                      'evidence_sources': ';'.join(source_list),
+                      'direct_call_targets': direct_targets, 'referenced_strings': string_refs,
+                      'pseudocode_file': str(pdc_file.relative_to(fa)) if pdc_file.is_file() else '',
+                      'detail_file': str(detail_path.relative_to(fa))
+                  })
+
+          write_csv(fa / 'callgraph_edges.csv', edges,
+                    ['binary','arch','caller_address','caller','callee_address','callee','call_site','evidence'])
+          write_csv(fa / 'function_detail_index.csv', detail_rows,
+                    ['binary','arch','address','name','size','instructions','call_count','branch_count','return_count',
+                     'load_count','store_count','incoming_direct_calls','outgoing_direct_calls','categories',
+                     'direct_call_targets','detail_file'])
+          write_csv(fa / 'feature_function_map.csv', feature_rows,
+                    ['feature','binary','arch','function','address','evidence_sources','direct_call_targets',
+                     'referenced_strings','pseudocode_file','detail_file'])
+          write_csv(fa / 'pdfj_failures.csv', detail_errors,
+                    ['binary','arch','address','pdfj_exit_code','stderr'])
+
+          grouped = defaultdict(list)
+          for row in feature_rows: grouped[row['feature']].append(row)
+          dossier = [
+              '# Feature-by-feature implementation dossiers', '',
+              '> 每个功能都尽可能关联真实函数地址、直接调用目标、字符串引用、反编译伪代码和指令级控制流。',
+              '> `pdc` 是近似反编译；功能分类来自函数名、直接被调用符号、字符串、调用指令和伪代码匹配。',
+              '> 没有足够证据时明确标注，不用通用模板伪造实现。', '',
+              '## Coverage', '',
+              f'- Function detail files: {len(detail_rows)} (global detail limit {detail_limit})',
+              f'- Direct call graph edges: {len(edges)}',
+              f'- Feature-to-function associations: {len(feature_rows)}',
+              f'- `pdfj` failures / empty outputs: {len(detail_errors)}',
+              '- Function detail index: `function_analysis/function_detail_index.csv`',
+              '- Direct call graph: `function_analysis/callgraph_edges.csv`',
+              '- Feature/function evidence map: `function_analysis/feature_function_map.csv`',
+              '- Disassembly failures: `function_analysis/pdfj_failures.csv`', ''
+          ]
+          coverage_rows = []
+          for feature, pattern in RULES.items():
+              rows = grouped.get(feature, [])
+              unique_functions = {(r['binary'], r['arch'], r['address']) for r in rows}
+              coverage_rows.append({'feature':feature,'function_count':len(unique_functions),
+                                    'status':'evidence_found' if unique_functions else 'no_static_function_match'})
+              dossier += [f'## {feature}', '']
+              if not rows:
+                  dossier += ['**未发现可直接关联的已反编译函数。**',
+                              '可能原因：该功能不存在、符号被剥离、当前函数选择上限未覆盖、实现位于未扫描组件/服务端，或静态特征不足。', '']
+                  continue
+              dossier += [f'- Associated function records: {len(unique_functions)}', '']
+              seen = set()
+              for row in rows:
+                  key = (row['binary'], row['arch'], row['address'])
+                  if key in seen: continue
+                  seen.add(key)
+                  dossier += [
+                      f"### `{row['function']}` — `{row['address']}`", '',
+                      f"- Binary / architecture: `{row['binary']}` / `{row['arch']}`",
+                      f"- Evidence sources for this category: `{row['evidence_sources'] or 'not resolved'}`",
+                      f"- Direct call targets: `{row['direct_call_targets'] or 'none resolved'}`",
+                      f"- Referenced strings: `{row['referenced_strings'] or 'none resolved'}`",
+                      f"- Function pseudocode file: `{row['pseudocode_file'] or 'not available'}`",
+                      f"- Detailed control-flow dossier: `{row['detail_file']}`", ''
+                  ]
+                  detail_content_path = fa / row['detail_file']
+                  detail_content = detail_content_path.read_text(encoding='utf-8', errors='replace') if detail_content_path.is_file() else ''
+                  pseudo_match = re.search(r'## radare2 approximate pseudocode\s*```text\s*(.*?)\s*```', detail_content, re.S)
+                  pseudo_excerpt = pseudo_match.group(1).strip()[:3600] if pseudo_match else '[该函数没有可展示的 pdc 输出]'
+                  dossier += ['#### 该函数的近似伪代码', '', '```text', pseudo_excerpt, '```', '',
+                              '**控制流细节：** 查看单函数档案中的调用者/被调用者、分支目标、调用点以及 LOAD/STORE 指令。', '']
+          dossier += [
+              '## 如何把功能链还原到可复现程度', '',
+              '1. 从 Frida `control_action` 记录取得 selector、target class 和原生调用栈。',
+              '2. 用调用栈中的符号定位 `function_index.csv` 和对应架构函数地址。',
+              '3. 查看单函数档案，逐条核对条件分支、直接调用点、字符串和内存读写指令。',
+              '4. 沿 `callgraph_edges.csv` 向下追踪被调用函数，沿反向边追踪调用者。',
+              '5. 对 Swift async/await、闭包、协议见证表、动态派发和间接调用，结合运行时事件确认。', '',
+              '## 静态分析边界', '',
+              '- 调用图仅包含 `pdfj` 中能解析到地址的直接调用；`blr` 等间接调用可能无法确定目标。',
+              '- 函数参数、返回值和局部变量名可能因优化/符号剥离而无法恢复。',
+              '- 静态分支只说明可能路径，不能证明某路径在运行时被执行。',
+              '- 未包含在客户端 IPA 中的服务端逻辑无法从 IPA 推出。', ''
+          ]
+          (fa / 'FEATURE_IMPLEMENTATION_DOSSIERS.md').write_text('\n'.join(dossier), encoding='utf-8')
+          write_csv(fa / 'feature_coverage.csv', coverage_rows, ['feature','function_count','status'])
+          print(f'Function details: {len(detail_rows)}; direct call graph edges: {len(edges)}; feature links: {len(feature_rows)}')
+          PY
+
       - name: Generate runtime UI inspector and capture instructions
         shell: bash
         run: |
@@ -640,9 +1531,30 @@ jobs:
                     senderClass: sender ? sender.$className : '',
                     senderLabel: sender ? valueOf(sender, 'accessibilityLabel') : '',
                     senderIdentifier: sender ? valueOf(sender, 'accessibilityIdentifier') : '',
-                    senderTitle: sender ? valueOf(sender, 'currentTitle') : ''
+                    senderTitle: sender ? valueOf(sender, 'currentTitle') : '',
+                    callStack: Thread.backtrace(this.context, Backtracer.ACCURATE)
+                      .slice(0, 18).map(DebugSymbol.fromAddress).map(function (x) { return x.toString(); })
                   });
                 } catch (e) { console.log('[i] Action decode failed: ' + e); }
+              }
+            });
+
+            // SwiftUI/自定义手势不一定经过 UIButton；记录手势状态变化作为补充线索。
+            hookMethod('UIGestureRecognizer', '- setState:', {
+              onEnter: function (args) {
+                try {
+                  var recognizer = new ObjC.Object(args[0]);
+                  send({
+                    type: 'gesture_state', recognizerClass: recognizer.$className,
+                    state: args[2].toInt32(),
+                    viewClass: (function () {
+                      try { var v = recognizer.view(); return v ? v.$className : ''; }
+                      catch (_) { return ''; }
+                    })(),
+                    callStack: Thread.backtrace(this.context, Backtracer.ACCURATE)
+                      .slice(0, 12).map(DebugSymbol.fromAddress).map(function (x) { return x.toString(); })
+                  });
+                } catch (_) {}
               }
             });
 
@@ -682,7 +1594,8 @@ jobs:
 
           - visible UIKit view hierarchy, including class, frame, text and accessibility labels/identifiers;
           - ViewController appearance events;
-          - UIControl action selector, target class and sender details;
+          - UIControl action selector, target class, sender details and native call stack;
+          - UIGestureRecognizer state changes and call stack (supplementary for SwiftUI/custom gestures);
           - UINavigationController push and UIViewController present transitions.
 
           Example usage on a computer that already has a compatible Frida setup and a test
@@ -736,10 +1649,21 @@ jobs:
               '- 按钮/控件方法名候选：`ui_analysis/interaction_candidates.csv`',
               '- 导航 API 出现位置：`ui_analysis/navigation_candidates.csv`',
               '- 这些只是静态符号线索；需要动态操作才能确认真实跳转条件与结果。', '',
-              '## 5. 代码实现线索',
+              '## 5. 代码实现线索（新增函数级分析）',
               '- Objective-C 类和头文件：`objc/`',
               '- Swift 类型、协议和 demangle 信息：`swift/`',
               '- Mach-O 函数、符号、导入导出及指令：`macho/`',
+              '- 全量函数地址/大小/基本块/调用引用：`function_analysis/function_index.csv`',
+              '- 按功能归类的近似伪代码与实现流程：`function_analysis/FEATURE_PSEUDOCODE.md`',
+              '- 单函数 pdc 输出：`function_analysis/<binary>/<arch>/*.md`',
+              '- 二进制字符串索引：`function_analysis/string_index.csv`',
+              '- 逐函数控制流/调用点档案：`function_analysis/function_details/`',
+              '- 函数级细节索引：`function_analysis/function_detail_index.csv`',
+              '- 函数调用关系图：`function_analysis/callgraph_edges.csv`',
+              '- 功能到函数的证据映射：`function_analysis/feature_function_map.csv`',
+              '- 功能覆盖统计：`function_analysis/feature_coverage.csv`',
+              '- 反汇编失败记录：`function_analysis/pdfj_failures.csv`',
+              '- 逐功能实现档案：`function_analysis/FEATURE_IMPLEMENTATION_DOSSIERS.md`',
               '- 功能映射索引：`feature_map.csv`', '',
               '## 6. 动态 UI 检查',
               '- Frida 检查脚本：`runtime_ui/frida_ui_inspector.js`',
@@ -753,7 +1677,11 @@ jobs:
               '- SwiftUI/UIKit 动态创建的界面，无法保证仅凭 IPA 静态还原完整 View 层级。',
               '- 符号剥离、混淆、优化、加密和运行时生成代码会减少可识别的类与方法。',
               '- 不能从 IPA 完整恢复原始源码、注释、变量名或服务端实现。',
-              '- 按钮真实行为、页面状态和功能调用顺序，需要在可运行的授权设备/模拟环境中动态验证。', '',
+              '- 按钮真实行为、页面状态和功能调用顺序，需要在可运行的授权设备/模拟环境中动态验证。',
+              '- pdc 伪代码属于反编译近似结果；功能档案以函数地址、调用引用、字符串引用和指令级分支证据为依据。',
+              '- 调用图只包含反汇编中可解析到函数地址的直接调用；间接调用可能无法解析。',
+              '- 分支指令只说明程序可能经过的控制流，不证明该分支在一次具体运行中已执行。',
+              '- 工具无法恢复原始源码、注释、准确变量名或未包含在客户端 IPA 中的服务端实现。', '',
           ]
           (root / 'ULTIMATE_REPORT.md').write_text('\n'.join(lines), encoding='utf-8')
           PY
@@ -765,13 +1693,17 @@ jobs:
             echo '- Main report: `ULTIMATE_REPORT.md`'
             echo '- UI map: `ui_analysis/ui_static_map.md`'
             echo '- Feature index: `feature_map.csv`'
-            echo '- Runtime inspector: `runtime_ui/frida_ui_inspector.js`'
+            echo '- Function-level pseudocode: `function_analysis/FEATURE_PSEUDOCODE.md`'
+            echo '- Full function index: `function_analysis/function_index.csv`'
+            echo '- Feature dossiers: `function_analysis/FEATURE_IMPLEMENTATION_DOSSIERS.md`'
+            echo '- Function call graph: `function_analysis/callgraph_edges.csv`'
+            echo '- Runtime inspector: `runtime_ui/frida_ui_inspector.js` (includes tap call stacks)'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload UI and feature analysis
         uses: actions/upload-artifact@v4
         with:
-          name: ios-app-ui-feature-analysis
+          name: ios-app-deep-reverse-analysis
           path: .ipa-reverse-work/analysis/
           if-no-files-found: error
           compression-level: 6
