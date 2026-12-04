@@ -304,6 +304,10 @@ jobs:
           mkdir -p "$ANALYSIS_DIR/macho" "$ANALYSIS_DIR/objc" "$ANALYSIS_DIR/swift"
           binary_count=0
 
+          # 先完整生成 NUL 分隔文件清单，避免循环体失败时 find 因管道提前关闭而报 stdout 错误。
+          macho_file_list="$WORK_DIR/macho_files.nul"
+          find "$APP_DIR" -type f -print0 > "$macho_file_list"
+
           while IFS= read -r -d '' binary; do
             description="$(file -b "$binary" 2>/dev/null || true)"
             [[ "$description" == *Mach-O* ]] || continue
@@ -329,16 +333,30 @@ jobs:
             rabin2 -i "$binary" > "$out/imports.txt" 2>&1 || true
             rabin2 -s "$binary" > "$out/symbols.txt" 2>&1 || true
 
+            # lipo -archs 对 thin/fat Mach-O 都可返回架构列表；不要在失败时猜测 arm64。
             archs="$(lipo -archs "$binary" 2>/dev/null || true)"
-            [[ -n "$archs" ]] || archs='arm64'
-            for arch in $archs; do
+            if [[ -z "$archs" ]]; then
+              echo "::warning::无法识别 Mach-O 架构，跳过该二进制：$relative ($description)"
+              continue
+            fi
+            read -r -a arch_array <<< "$archs"
+            for arch in "${arch_array[@]}"; do
               safe_arch="$(printf '%s' "$arch" | tr -cd 'A-Za-z0-9_-')"
-              # radare2 必须读取当前架构的 thin Mach-O，避免 fat binary 的默认切片导致地址错配。
+              # radare2 必须读取当前架构的 thin Mach-O。单架构文件本身已经是 thin，直接复制；
+              # 只有包含多个架构的 fat binary 才能使用 lipo -thin。
               thin_dir="$WORK_DIR/thin_macho/$safe_name"
               thin_binary="$thin_dir/$safe_arch"
               mkdir -p "$thin_dir"
-              if [[ ! -s "$thin_binary" ]]; then
-                lipo -thin "$arch" "$binary" -output "$thin_binary"
+              existing_thin_archs="$(lipo -archs "$thin_binary" 2>/dev/null || true)"
+              if [[ ! -s "$thin_binary" ]] || [[ "$existing_thin_archs" != "$arch" ]]; then
+                rm -f "$thin_binary"
+                if [[ "${#arch_array[@]}" -eq 1 ]]; then
+                  cp "$binary" "$thin_binary"
+                elif ! lipo -thin "$arch" "$binary" -output "$thin_binary"; then
+                  echo "::warning::无法从 fat Mach-O 提取架构 $arch，跳过该架构：$relative"
+                  rm -f "$thin_binary"
+                  continue
+                fi
               fi
               otool -arch "$arch" -hv "$binary" > "$out/header_${safe_arch}.txt" 2>&1 || true
               otool -arch "$arch" -l "$binary" > "$out/load_commands_${safe_arch}.txt" 2>&1 || true
@@ -381,7 +399,7 @@ jobs:
                 fi
               fi
             done
-          done < <(find "$APP_DIR" -type f -print0)
+          done < "$macho_file_list"
 
           if [[ "$binary_count" -eq 0 ]]; then
             echo '::error::在 .app 内没有发现 Mach-O 文件。'
@@ -527,7 +545,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$ANALYSIS_DIR/function_analysis"
           "$PYTHON" - "$APP_DIR" "$ANALYSIS_DIR" "$WORK_DIR" <<'PY'
-          import csv, json, pathlib, re, subprocess, sys
+          import csv, json, pathlib, re, shutil, subprocess, sys
           from collections import defaultdict
 
           app, root, work = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
@@ -712,6 +730,42 @@ jobs:
                           return 0
               return 0
 
+          def prepare_thin_binary(source, arch, target):
+              """Return an architecture-specific Mach-O. Copy thin inputs; slice only fat inputs."""
+              source = pathlib.Path(source)
+              target = pathlib.Path(target)
+              if not source.is_file():
+                  return None
+              target.parent.mkdir(parents=True, exist_ok=True)
+
+              def arches_for(path):
+                  try:
+                      proc = subprocess.run(['lipo', '-archs', str(path)], capture_output=True,
+                                            text=True, timeout=15)
+                      return proc.stdout.strip().split() if proc.returncode == 0 else []
+                  except Exception:
+                      return []
+
+              if target.is_file() and target.stat().st_size:
+                  existing_arches = arches_for(target)
+                  if existing_arches == [arch]:
+                      return target
+                  target.unlink(missing_ok=True)
+
+              source_arches = arches_for(source)
+              if arch not in source_arches:
+                  return None
+              if len(source_arches) == 1:
+                  shutil.copy2(source, target)
+                  return target
+
+              result = subprocess.run(['lipo', '-thin', arch, str(source), '-output', str(target)],
+                                      capture_output=True, text=True, timeout=30)
+              if result.returncode == 0 and target.is_file() and target.stat().st_size:
+                  return target
+              target.unlink(missing_ok=True)
+              return None
+
           def feature_categories(text):
               value = str(text or '')
               return [label for label, (pattern, _) in FEATURE_RULES.items()
@@ -751,10 +805,14 @@ jobs:
               binary_key = safe_name(relative)
               binary_root = root / 'macho' / binary_key
               try:
-                  arch_text = subprocess.run(['lipo', '-archs', str(binary)], capture_output=True, text=True, timeout=10).stdout.strip()
-                  arches = arch_text.split() if arch_text else ['arm64']
+                  arch_proc = subprocess.run(['lipo', '-archs', str(binary)], capture_output=True,
+                                             text=True, timeout=10)
+                  arches = arch_proc.stdout.strip().split() if arch_proc.returncode == 0 else []
               except Exception:
-                  arches = ['arm64']
+                  arches = []
+              if not arches:
+                  print(f'[warn] 无法读取架构列表，跳过函数分析：{relative}')
+                  continue
 
               for arch in arches:
                   arch_key = safe_name(arch)
@@ -769,15 +827,8 @@ jobs:
 
                   arch_out = out_root / binary_key / arch_key
                   arch_out.mkdir(parents=True, exist_ok=True)
-                  thin_binary = work / 'thin_macho' / binary_key / arch_key
-                  if not thin_binary.is_file():
-                      thin_binary.parent.mkdir(parents=True, exist_ok=True)
-                      thin_result = subprocess.run(
-                          ['lipo', '-thin', arch, str(binary), '-output', str(thin_binary)],
-                          capture_output=True, text=True, timeout=30
-                      )
-                      if thin_result.returncode != 0:
-                          thin_binary = binary
+                  thin_path = work / 'thin_macho' / binary_key / arch_key
+                  thin_binary = prepare_thin_binary(binary, arch, thin_path)
                   normalized = []
                   for f in functions:
                       if not isinstance(f, dict):
@@ -867,7 +918,10 @@ jobs:
                   for rank, (score, row, address, cats) in enumerate(selected, 1):
                       if pseudocode_total >= max_global_pseudocode:
                           break
-                      pseudo, rc = run_decompiler(thin_binary, address)
+                      if thin_binary is None:
+                          pseudo, rc = ('[无法生成该架构的 thin Mach-O 切片；已跳过 pdc。]', 1)
+                      else:
+                          pseudo, rc = run_decompiler(thin_binary, address)
                       pseudocode_total += 1
                       file_name = f'{rank:03d}_{address:x}.md'
                       (arch_out / file_name).write_text(
@@ -1018,7 +1072,7 @@ jobs:
         run: |
           set -euo pipefail
           "$PYTHON" - "$APP_DIR" "$ANALYSIS_DIR" "$WORK_DIR" <<'PY'
-          import csv, json, pathlib, re, subprocess, sys
+          import csv, json, pathlib, re, shutil, subprocess, sys
           from collections import defaultdict
 
           app, root, work = map(pathlib.Path, sys.argv[1:4])
@@ -1087,6 +1141,40 @@ jobs:
           def hex_addr(value):
               n = as_int(value)
               return f'0x{n:x}' if n else ''
+
+          def prepare_thin_binary(source, arch, target):
+              """Return an architecture-specific Mach-O. Copy thin inputs; slice only fat inputs."""
+              source = pathlib.Path(source)
+              target = pathlib.Path(target)
+              if not source.is_file():
+                  return None
+              target.parent.mkdir(parents=True, exist_ok=True)
+
+              def arches_for(path):
+                  try:
+                      proc = subprocess.run(['lipo', '-archs', str(path)], capture_output=True,
+                                            text=True, timeout=15)
+                      return proc.stdout.strip().split() if proc.returncode == 0 else []
+                  except Exception:
+                      return []
+
+              if target.is_file() and target.stat().st_size:
+                  if arches_for(target) == [arch]:
+                      return target
+                  target.unlink(missing_ok=True)
+
+              source_arches = arches_for(source)
+              if arch not in source_arches:
+                  return None
+              if len(source_arches) == 1:
+                  shutil.copy2(source, target)
+                  return target
+              result = subprocess.run(['lipo', '-thin', arch, str(source), '-output', str(target)],
+                                      capture_output=True, text=True, timeout=30)
+              if result.returncode == 0 and target.is_file() and target.stat().st_size:
+                  return target
+              target.unlink(missing_ok=True)
+              return None
 
           def parse_json_output(raw):
               raw = (raw or '').strip()
@@ -1157,16 +1245,15 @@ jobs:
               arch_key = selected['_arch_key']
               binary_rel = selected.get('binary','')
               source_binary = app / binary_rel
-              thin = work / 'thin_macho' / binary_key / arch_key
-              if not thin.is_file() and source_binary.is_file():
-                  thin.parent.mkdir(parents=True, exist_ok=True)
-                  try:
-                      subprocess.run(
-                          ['lipo', '-thin', selected.get('arch',arch_key), str(source_binary), '-output', str(thin)],
-                          capture_output=True, text=True, timeout=30, check=True
-                      )
-                  except Exception:
-                      thin = source_binary
+              thin_path = work / 'thin_macho' / binary_key / arch_key
+              thin = prepare_thin_binary(source_binary, selected.get('arch', arch_key), thin_path)
+              if thin is None:
+                  detail_errors.append({
+                      'binary': binary_rel, 'arch': selected.get('arch', arch_key),
+                      'address': selected.get('address', ''), 'pdfj_exit_code': 1,
+                      'stderr': '无法准备对应架构的 Mach-O：源文件架构列表与目标架构不匹配，或 lipo 切片失败。'
+                  })
+                  continue
               address = selected.get('address','')
               addr_int = as_int(address)
               if not addr_int:
