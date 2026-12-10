@@ -15,8 +15,9 @@ concurrency:
 jobs:
   reverse-analysis:
     name: Analyze UI structure and app implementation
-    runs-on: macos-latest
-    timeout-minutes: 360
+    # 24 小时任务需要已注册的 macOS self-hosted Runner；GitHub-hosted macOS 最长 6 小时。
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 1440
     env:
       WORK_DIR: ${{ github.workspace }}/.ipa-reverse-work
       FULL_DISASSEMBLY: 'true'
@@ -284,7 +285,8 @@ jobs:
           def safe_name(value):
               return re.sub(r'[^A-Za-z0-9._-]+', '_', str(value))[:180]
 
-          # 1) Exhaustive file / resource inventory. Hashes are recorded to support diffing builds.
+          # 1) Exhaustive non-image file inventory. Icon / image assets are intentionally excluded.
+          image_asset_suffixes = {'.png', '.jpg', '.jpeg', '.webp', '.heic', '.gif', '.svg', '.car', '.icns', '.ico', '.tif', '.tiff', '.bmp', '.avif', '.apng', '.jxl', '.jp2'}
           file_rows, extension_counts, extension_bytes = [], collections.Counter(), collections.Counter()
           bundle_rows, plist_rows, resource_rows = [], [], []
           for path in sorted(app.rglob('*')):
@@ -292,6 +294,9 @@ jobs:
                   continue
               rel = str(path.relative_to(app))
               suffix = path.suffix.lower() or '[no extension]'
+              # 不收录图标、图片及 Assets.car（其中可能封装图标/图片）。
+              if suffix in image_asset_suffixes:
+                  continue
               size = path.stat().st_size
               extension_counts[suffix] += 1
               extension_bytes[suffix] += size
@@ -304,7 +309,7 @@ jobs:
               except OSError:
                   sha = ''
               file_rows.append({'path':rel, 'extension':suffix, 'size_bytes':size, 'sha256':sha})
-              if suffix in {'.png','.jpg','.jpeg','.webp','.heic','.gif','.pdf','.svg','.ttf','.otf','.woff','.woff2','.mp3','.m4a','.wav','.aac','.mp4','.mov','.car','.metallib','.momd','.mlmodelc','.sqlite','.db','.json','.plist','.strings','.stringsdict','.storyboardc','.nib'}:
+              if suffix in {'.pdf','.ttf','.otf','.woff','.woff2','.mp3','.m4a','.wav','.aac','.mp4','.mov','.metallib','.momd','.mlmodelc','.sqlite','.db','.json','.plist','.strings','.stringsdict','.storyboardc','.nib'}:
                   resource_rows.append({'path':rel, 'kind':suffix, 'size_bytes':size, 'sha256':sha})
               if path.name == 'Info.plist':
                   data = load_plist(path)
@@ -443,28 +448,7 @@ jobs:
           write_csv(dependencies/'linked_libraries.csv', dependency_rows, ['binary','architectures','dependency'])
           write_csv(dependencies/'loader_metadata.csv', loader_rows, ['binary','command','detail'])
 
-          # 5) Asset catalogs: export metadata only; do not dump rendered source images.
-          assetutil = shutil.which('assetutil')
-          if not assetutil:
-              try:
-                  qrc,qout,_=run(['xcrun','--find','assetutil'],timeout=15)
-                  if qrc == 0: assetutil=qout.decode().strip()
-              except Exception: pass
-          asset_results=[]
-          if assetutil:
-              for car in sorted(app.rglob('*.car')):
-                  rc,out,err=run([assetutil,'--info',str(car)],timeout=120)
-                  dest=resources/(safe_name(str(car.relative_to(app)))+'.asset_catalog.json')
-                  parsed=None
-                  if rc == 0:
-                      try: parsed=json.loads(out.decode('utf-8','replace'))
-                      except Exception: parsed=None
-                  if parsed is not None:
-                      write_json(dest,parsed)
-                  asset_results.append({'path':str(car.relative_to(app)),'assetutil_exit_code':rc,
-                                        'metadata_file':str(dest.relative_to(root)) if parsed is not None else '',
-                                        'stderr':err.decode('utf-8','replace')[:1200]})
-          write_json(resources/'asset_catalog_analysis.json', asset_results)
+          # 5) Image/icon resources and Assets.car are intentionally not inspected or exported.
 
           summary = {
               'files_inventoried':len(file_rows), 'bundles_found':len(bundle_rows),
@@ -473,7 +457,7 @@ jobs:
               'entitlement_sets_decoded':len(entitlement_rows),
               'provisioning_profiles_decoded':sum(1 for x in profile_rows if x['decode_exit_code']==0),
               'dynamic_library_edges':len(dependency_rows), 'loader_metadata_rows':len(loader_rows),
-              'asset_catalogs_found':len(asset_results), 'assetutil_available':bool(assetutil)
+              'image_and_icon_assets_excluded':True
           }
           write_json(audit/'audit_summary.json',summary)
           print(json.dumps(summary,ensure_ascii=False))
@@ -2224,7 +2208,7 @@ jobs:
               '- 功能映射索引：`feature_map.csv`',
               '- 全量 bundle / 文件 / SHA-256 清单：`bundle_audit/file_inventory.csv`、`bundle_audit/bundle_inventory.json`',
               '- 资源类型和文件清单：`resources/resource_type_summary.json`、`resources/resource_inventory.csv`',
-              '- Assets.car 元数据：`resources/asset_catalog_analysis.json` 及生成的 catalog JSON',
+              '- 图标、图片文件及 Assets.car 已排除，不生成图像资源清单或目录元数据。',
               '- PrivacyInfo.xcprivacy：`bundle_audit/privacy_manifest_summary.json`',
               '- 代码签名和 entitlements：`signing/code_signature_audit.json`、`signing/entitlements.json`',
               '- Provisioning Profile 摘要：`signing/provisioning_profile_summary.json`',
@@ -2237,7 +2221,7 @@ jobs:
               '- 使用说明：`runtime_ui/README_RUNTIME_CAPTURE.md`',
               '- GitHub 托管 Runner 不会自动连接个人 iPhone，因此本次静态工作流不会生成真实运行截图。', '',
               '## 7. 数据范围与隐私处理',
-              '- 资源清单记录路径、类型、大小和 SHA-256；Assets.car 仅尝试提取目录元数据，不导出渲染后的图像内容。',
+              '- 非图像资源清单记录路径、类型、大小和 SHA-256；图标、图片及 Assets.car 不纳入分析或报告。',
               '- URL 常量只输出 scheme、host 和经过清理的 path；query、fragment、userinfo 不会写入 URL 报告。',
               '- 疑似密钥只记录类型、所在二进制和地址，不输出候选值；仍应人工检查原始字符串索引。',
               '- 本工作流不抓取运行时网络流量，也不上传原始 IPA 或原始 Mach-O。', '',
@@ -2247,7 +2231,8 @@ jobs:
               '- 不能从 IPA 完整恢复原始源码、注释、变量名或服务端实现。',
               '- 按钮真实行为、页面状态和功能调用顺序，需要在可运行的授权设备/模拟环境中动态验证。',
               '- pdc 伪代码属于反编译近似结果；功能档案以函数地址、调用引用、字符串引用和指令级分支证据为依据。',
-              '- 默认完整模式会逐一尝试所有已识别函数的 pdc 与详细指令分析；大型 IPA 可能达到 Runner 超时或磁盘限制。',
+              '- 默认完整模式会逐一尝试所有已识别函数的 pdc 与详细指令分析；大型 IPA 仍可能达到 Runner 磁盘或内存限制。',
+              '- 任务超时设为 24 小时，必须使用已注册的 macOS self-hosted Runner；GitHub-hosted Runner 的单任务执行上限为 6 小时。',
               '- 调用图只包含反汇编中可解析到函数地址的直接调用；间接调用可能无法解析。',
               '- 分支指令只说明程序可能经过的控制流，不证明该分支在一次具体运行中已执行。',
               '- 工具无法恢复原始源码、注释、准确变量名或未包含在客户端 IPA 中的服务端实现。', '',
@@ -2268,7 +2253,7 @@ jobs:
             echo '- Function call graph: `function_analysis/callgraph_edges.csv`'
             echo '- Runtime inspector: `runtime_ui/frida_ui_inspector.js` (tap call stacks, pop/dismiss, tabs and page transitions)'
             echo '- Bundle/signing/privacy audit: `bundle_audit/`, `signing/`'
-            echo '- Resources and asset metadata: `resources/`'
+            echo '- Non-image resources only; icons, images and Assets.car are excluded: `resources/`'
             echo '- Dependency/load-command graph: `dependencies/`'
             echo '- Sanitized URL and secret indicators: `string_analysis/`'
           } >> "$GITHUB_STEP_SUMMARY"
