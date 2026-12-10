@@ -16,10 +16,14 @@ jobs:
   reverse-analysis:
     name: Analyze UI structure and app implementation
     runs-on: macos-latest
-    timeout-minutes: 120
+    timeout-minutes: 360
     env:
       WORK_DIR: ${{ github.workspace }}/.ipa-reverse-work
       FULL_DISASSEMBLY: 'true'
+      FULL_PSEUDOCODE: 'true'
+      MAX_PSEUDOCODE_PER_BINARY: '0' # 0 = no artificial per-binary limit
+      MAX_PSEUDOCODE_TOTAL: '0'      # 0 = no artificial global limit
+      MAX_FUNCTION_DETAILS: '0'     # 0 = detail every successfully indexed function
 
     steps:
       - name: Checkout repository
@@ -243,6 +247,236 @@ jobs:
                   md.append(f'- Permission prompt `{k}`: {v}')
               md.append('')
           (meta_out / 'bundle_metadata.md').write_text('\n'.join(md), encoding='utf-8')
+          PY
+
+      - name: Comprehensive bundle, resources, privacy and signing audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$ANALYSIS_DIR/bundle_audit" "$ANALYSIS_DIR/signing" "$ANALYSIS_DIR/resources" "$ANALYSIS_DIR/dependencies"
+          "$PYTHON" - "$APP_DIR" "$ANALYSIS_DIR" <<'PY'
+          import collections, csv, hashlib, json, os, pathlib, plistlib, re, shutil, subprocess, sys
+
+          app, root = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+          audit = root / 'bundle_audit'
+          signing = root / 'signing'
+          resources = root / 'resources'
+          dependencies = root / 'dependencies'
+          for directory in (audit, signing, resources, dependencies): directory.mkdir(parents=True, exist_ok=True)
+
+          def run(args, timeout=45):
+              try:
+                  p = subprocess.run(args, capture_output=True, timeout=timeout)
+                  return p.returncode, p.stdout or b'', p.stderr or b''
+              except Exception as exc:
+                  return 1, b'', str(exc).encode('utf-8', 'replace')
+
+          def load_plist(path):
+              try:
+                  with path.open('rb') as f: return plistlib.load(f)
+              except Exception:
+                  return {}
+
+          def write_json(path, value):
+              path.parent.mkdir(parents=True, exist_ok=True)
+              path.write_text(json.dumps(value, ensure_ascii=False, indent=2, default=str), encoding='utf-8')
+
+          def safe_name(value):
+              return re.sub(r'[^A-Za-z0-9._-]+', '_', str(value))[:180]
+
+          # 1) Exhaustive file / resource inventory. Hashes are recorded to support diffing builds.
+          file_rows, extension_counts, extension_bytes = [], collections.Counter(), collections.Counter()
+          bundle_rows, plist_rows, resource_rows = [], [], []
+          for path in sorted(app.rglob('*')):
+              if not path.is_file():
+                  continue
+              rel = str(path.relative_to(app))
+              suffix = path.suffix.lower() or '[no extension]'
+              size = path.stat().st_size
+              extension_counts[suffix] += 1
+              extension_bytes[suffix] += size
+              digest = hashlib.sha256()
+              try:
+                  with path.open('rb') as stream:
+                      for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                          digest.update(chunk)
+                  sha = digest.hexdigest()
+              except OSError:
+                  sha = ''
+              file_rows.append({'path':rel, 'extension':suffix, 'size_bytes':size, 'sha256':sha})
+              if suffix in {'.png','.jpg','.jpeg','.webp','.heic','.gif','.pdf','.svg','.ttf','.otf','.woff','.woff2','.mp3','.m4a','.wav','.aac','.mp4','.mov','.car','.metallib','.momd','.mlmodelc','.sqlite','.db','.json','.plist','.strings','.stringsdict','.storyboardc','.nib'}:
+                  resource_rows.append({'path':rel, 'kind':suffix, 'size_bytes':size, 'sha256':sha})
+              if path.name == 'Info.plist':
+                  data = load_plist(path)
+                  if data:
+                      bundle_rows.append({
+                          'path':str(path.parent.relative_to(app)),
+                          'bundle_id':data.get('CFBundleIdentifier'),
+                          'name':data.get('CFBundleDisplayName') or data.get('CFBundleName'),
+                          'executable':data.get('CFBundleExecutable'),
+                          'package_type':data.get('CFBundlePackageType'),
+                          'version':data.get('CFBundleShortVersionString'),
+                          'build':data.get('CFBundleVersion'),
+                          'minimum_os':data.get('MinimumOSVersion'),
+                          'platform':data.get('DTPlatformName'),
+                          'sdk':data.get('DTSDKName'),
+                          'url_types':data.get('CFBundleURLTypes',[]),
+                          'query_schemes':data.get('LSApplicationQueriesSchemes',[]),
+                          'background_modes':data.get('UIBackgroundModes',[]),
+                          'ats':data.get('NSAppTransportSecurity',{}),
+                          'document_types':data.get('CFBundleDocumentTypes',[]),
+                          'exported_type_count':len(data.get('UTExportedTypeDeclarations',[]) or []),
+                          'imported_type_count':len(data.get('UTImportedTypeDeclarations',[]) or []),
+                          'usage_description_keys':sorted(k for k in data if 'UsageDescription' in k),
+                          'privacy_manifest_present':(path.parent/'PrivacyInfo.xcprivacy').is_file()
+                      })
+                      plist_rows.append({'path':rel,'parse_status':'parsed','top_level_keys':len(data)})
+              elif suffix in {'.plist','.xcprivacy'}:
+                  data = load_plist(path)
+                  plist_rows.append({'path':rel,'parse_status':'parsed' if data else 'unparsed_or_non_plist','top_level_keys':len(data) if isinstance(data,dict) else 0})
+
+          def write_csv(path, rows, fields):
+              with path.open('w', encoding='utf-8-sig', newline='') as f:
+                  w = csv.DictWriter(f, fieldnames=fields, extrasaction='ignore')
+                  w.writeheader(); w.writerows(rows)
+
+          write_csv(audit/'file_inventory.csv', file_rows, ['path','extension','size_bytes','sha256'])
+          write_csv(resources/'resource_inventory.csv', resource_rows, ['path','kind','size_bytes','sha256'])
+          write_csv(audit/'plist_inventory.csv', plist_rows, ['path','parse_status','top_level_keys'])
+          write_json(audit/'bundle_inventory.json', bundle_rows)
+          write_json(resources/'resource_type_summary.json', [
+              {'extension':ext,'file_count':extension_counts[ext],'total_bytes':extension_bytes[ext]}
+              for ext in sorted(extension_counts)
+          ])
+
+          # 2) Privacy manifests: retain declared API categories and accessed-API reasons.
+          privacy = []
+          for path in sorted(app.rglob('PrivacyInfo.xcprivacy')):
+              data = load_plist(path)
+              privacy.append({
+                  'path':str(path.relative_to(app)),
+                  'accessed_api_types':data.get('NSPrivacyAccessedAPITypes',[]) if isinstance(data,dict) else [],
+                  'collected_data_types':data.get('NSPrivacyCollectedDataTypes',[]) if isinstance(data,dict) else [],
+                  'tracking':data.get('NSPrivacyTracking') if isinstance(data,dict) else None,
+                  'tracking_domains':data.get('NSPrivacyTrackingDomains',[]) if isinstance(data,dict) else []
+              })
+          write_json(audit/'privacy_manifest_summary.json', privacy)
+
+          # 3) Code signature / entitlements audit. Values are metadata, not signature bypasses.
+          signature_rows, entitlement_rows, profile_rows = [], [], []
+          bundle_dirs = [app] + [p for p in app.rglob('*') if p.is_dir() and p.suffix.lower() in {'.app','.appex','.framework','.xpc'}]
+          seen = set()
+          for bundle in bundle_dirs:
+              rel = str(bundle.relative_to(app)) if bundle != app else '.'
+              if rel in seen: continue
+              seen.add(rel)
+              rc, out, err = run(['codesign','-dv','--verbose=4',str(bundle)], timeout=30)
+              signature_text = (out+err).decode('utf-8','replace')
+              fields = {}
+              for line in signature_text.splitlines():
+                  if '=' in line:
+                      k,v=line.split('=',1)
+                      if k in {'Identifier','Format','CodeDirectory','Signature','Authority','TeamIdentifier','Sealed Resources','Internal requirements count','Runtime Version','Platform','CDHash','Executable'}:
+                          fields[k]=v.strip()
+              vrc, vout, verr = run(['codesign','--verify','--deep','--strict',str(bundle)], timeout=60)
+              signature_rows.append({'bundle':rel,'display':fields,'verify_exit_code':vrc,
+                                     'verify_message':(vout+verr).decode('utf-8','replace')[:1200]})
+              erc, eout, eerr = run(['codesign','-d','--entitlements',':-',str(bundle)], timeout=30)
+              raw = eout+eerr
+              parsed = {}
+              for candidate in (raw,):
+                  starts=[i for i in (candidate.find(b'<?xml'),candidate.find(b'bplist00')) if i>=0]
+                  if starts:
+                      try: parsed=plistlib.loads(candidate[min(starts):]); break
+                      except Exception: pass
+              if isinstance(parsed,dict) and parsed:
+                  entitlement_rows.append({'bundle':rel,'entitlements':parsed})
+
+          for profile in sorted(app.rglob('embedded.mobileprovision')):
+              rc, out, err = run(['security','cms','-D','-i',str(profile)], timeout=30)
+              data = {}
+              if rc == 0:
+                  try: data=plistlib.loads(out)
+                  except Exception: data={}
+              ent = data.get('Entitlements',{}) if isinstance(data,dict) else {}
+              profile_rows.append({
+                  'path':str(profile.relative_to(app)), 'decode_exit_code':rc,
+                  'name':data.get('Name') if data else None,
+                  'uuid':data.get('UUID') if data else None,
+                  'team_identifier':data.get('TeamIdentifier',[]) if data else [],
+                  'application_identifier_prefix':data.get('ApplicationIdentifierPrefix',[]) if data else [],
+                  'creation_date':data.get('CreationDate') if data else None,
+                  'expiration_date':data.get('ExpirationDate') if data else None,
+                  'provisioned_device_count':len(data.get('ProvisionedDevices',[]) or []) if data else 0,
+                  'get_task_allow':ent.get('get-task-allow') if ent else None,
+                  'aps_environment':ent.get('aps-environment') if ent else None,
+                  'entitlement_keys':sorted(ent.keys()) if ent else []
+              })
+          write_json(signing/'code_signature_audit.json', signature_rows)
+          write_json(signing/'entitlements.json', entitlement_rows)
+          write_json(signing/'provisioning_profile_summary.json', profile_rows)
+
+          # 4) Dynamic library dependencies and loader paths for every Mach-O in the app bundle.
+          dependency_rows, loader_rows = [], []
+          for path in sorted(p for p in app.rglob('*') if p.is_file()):
+              rc, out, err = run(['file','-b',str(path)], timeout=10)
+              if b'Mach-O' not in out:
+                  continue
+              rel = str(path.relative_to(app))
+              arc_rc, arc_out, _ = run(['lipo','-archs',str(path)], timeout=15)
+              archs = arc_out.decode('utf-8','replace').strip().split() if arc_rc == 0 else []
+              lrc, lout, lerr = run(['otool','-L',str(path)], timeout=30)
+              lines = lout.decode('utf-8','replace').splitlines()[1:]
+              for line in lines:
+                  value=line.strip()
+                  if value:
+                      dependency_rows.append({'binary':rel,'architectures':' '.join(archs),'dependency':value})
+              crc, cout, cerr = run(['otool','-l',str(path)], timeout=45)
+              text=cout.decode('utf-8','replace')
+              current_command=''
+              for line in text.splitlines():
+                  m=re.match(r'\s*cmd\s+(LC_[A-Z0-9_]+)',line)
+                  if m: current_command=m.group(1)
+                  if current_command in {'LC_RPATH','LC_LOAD_DYLIB','LC_LOAD_WEAK_DYLIB','LC_REEXPORT_DYLIB','LC_LOAD_UPWARD_DYLIB','LC_LOAD_DYLINKER','LC_BUILD_VERSION','LC_VERSION_MIN_IPHONEOS','LC_ENCRYPTION_INFO','LC_ENCRYPTION_INFO_64','LC_DYLD_CHAINED_FIXUPS','LC_CODE_SIGNATURE'}:
+                      if re.match(r'\s*(cmd|cmdsize|name|path|platform|minos|sdk|cryptoff|cryptsize|cryptid|dataoff|datasize)\b',line):
+                          loader_rows.append({'binary':rel,'command':current_command,'detail':line.strip()})
+          write_csv(dependencies/'linked_libraries.csv', dependency_rows, ['binary','architectures','dependency'])
+          write_csv(dependencies/'loader_metadata.csv', loader_rows, ['binary','command','detail'])
+
+          # 5) Asset catalogs: export metadata only; do not dump rendered source images.
+          assetutil = shutil.which('assetutil')
+          if not assetutil:
+              try:
+                  qrc,qout,_=run(['xcrun','--find','assetutil'],timeout=15)
+                  if qrc == 0: assetutil=qout.decode().strip()
+              except Exception: pass
+          asset_results=[]
+          if assetutil:
+              for car in sorted(app.rglob('*.car')):
+                  rc,out,err=run([assetutil,'--info',str(car)],timeout=120)
+                  dest=resources/(safe_name(str(car.relative_to(app)))+'.asset_catalog.json')
+                  parsed=None
+                  if rc == 0:
+                      try: parsed=json.loads(out.decode('utf-8','replace'))
+                      except Exception: parsed=None
+                  if parsed is not None:
+                      write_json(dest,parsed)
+                  asset_results.append({'path':str(car.relative_to(app)),'assetutil_exit_code':rc,
+                                        'metadata_file':str(dest.relative_to(root)) if parsed is not None else '',
+                                        'stderr':err.decode('utf-8','replace')[:1200]})
+          write_json(resources/'asset_catalog_analysis.json', asset_results)
+
+          summary = {
+              'files_inventoried':len(file_rows), 'bundles_found':len(bundle_rows),
+              'resource_files':len(resource_rows), 'privacy_manifests':len(privacy),
+              'signed_bundle_containers_checked':len(signature_rows),
+              'entitlement_sets_decoded':len(entitlement_rows),
+              'provisioning_profiles_decoded':sum(1 for x in profile_rows if x['decode_exit_code']==0),
+              'dynamic_library_edges':len(dependency_rows), 'loader_metadata_rows':len(loader_rows),
+              'asset_catalogs_found':len(asset_results), 'assetutil_available':bool(assetutil)
+          }
+          write_json(audit/'audit_summary.json',summary)
+          print(json.dumps(summary,ensure_ascii=False))
           PY
 
       - name: Inventory compiled Storyboards, NIBs and UI definition files
@@ -545,7 +779,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$ANALYSIS_DIR/function_analysis"
           "$PYTHON" - "$APP_DIR" "$ANALYSIS_DIR" "$WORK_DIR" <<'PY'
-          import csv, json, pathlib, re, shutil, subprocess, sys
+          import csv, json, os, pathlib, re, shutil, subprocess, sys
           from collections import defaultdict
 
           app, root, work = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
@@ -692,6 +926,24 @@ jobs:
                       '''检查输入格式、解码模型、必需字段、兼容性默认值、编码输出和解析异常分支。'''),
               '日志/分析': (r'OSLog|Logger|os_log|Analytics|trackEvent|MetricKit|Crashlytics|Sentry|埋点|日志|分析事件',
                       '''检查事件名称、触发时机、属性构造、日志级别和错误记录；避免把日志调用推断为业务行为。'''),
+              '网页与 WebView': (r'WKWebView|UIWebView|WKNavigationDelegate|WKScriptMessageHandler|JavaScriptCore|webView|网页|浏览器', '检查 WebView 创建、导航代理、脚本消息桥、内容进程配置与导航策略。'),
+              '定位与地图': (r'CoreLocation|CLLocationManager|CLGeocoder|MapKit|MKMapView|地理位置|定位|地图', '检查定位授权、精度/后台配置、位置更新入口及地图展示调用。'),
+              '蓝牙与外设': (r'CoreBluetooth|CBCentralManager|CBPeripheral|EAAccessory|ExternalAccessory|蓝牙|外设', '检查蓝牙中央/外设角色、扫描/连接/服务发现调用及外设协议声明。'),
+              '相机与麦克风': (r'AVCapture|AVAudioSession|AVAudioRecorder|AVAudioEngine|UIImagePickerController|相机|麦克风|录音|拍摄', '检查媒体授权、采集会话、输入输出设备及录制/拍摄流程。'),
+              '照片与媒体库': (r'Photos|PHPhotoLibrary|PHAsset|PhotoKit|PHPicker|照片|相册|媒体库', '检查照片授权等级、资源查询、编辑请求与导入/导出流程。'),
+              '联系人与日历': (r'Contacts|CNContactStore|EventKit|EKEventStore|联系人|通讯录|日历', '检查联系人/日历授权、查询谓词、字段读取和写入操作。'),
+              '位置以外的传感器': (r'CoreMotion|CMMotionManager|CMHeadphoneMotionManager|CMPedometer|传感器|陀螺仪|加速度计', '检查传感器可用性、采样频率、更新回调和后台限制。'),
+              '健康数据': (r'HealthKit|HKHealthStore|HKObjectQuery|HKSampleQuery|健康数据|HealthKit', '检查 HealthKit 类型、读写权限请求和查询入口；不推断用户实际健康数据。'),
+              '云同步与 iCloud': (r'CloudKit|CKContainer|CKDatabase|NSUbiquitousKeyValueStore|ubiquity|iCloud|云同步', '检查容器标识、CloudKit 数据库操作、iCloud 文件协调和同步触发点。'),
+              '推送与通知扩展': (r'UNNotificationServiceExtension|UNNotificationContentExtension|UNUserNotificationCenter|通知扩展|推送扩展', '检查通知扩展入口、内容修改回调和通知类别处理。'),
+              '小组件与 App Intents': (r'WidgetKit|WidgetExtension|AppIntents|AppIntent|TimelineProvider|小组件|快捷指令', '检查 Widget 时间线提供者、Intent 参数模型和系统入口声明。'),
+              '机器学习与视觉': (r'CoreML|MLModel|Vision|VNRecognize|VNDetect|NaturalLanguage|NLLanguage|机器学习|图像识别', '检查模型资源、推理入口、Vision 请求和自然语言处理 API。'),
+              'AR 与图形': (r'ARKit|RealityKit|SceneKit|Metal|CAMetalLayer|MTLDevice|增强现实|渲染', '检查渲染设备初始化、图形资源创建和 AR 会话配置。'),
+              '应用组与共享容器': (r'group\.|containerURLForSecurityApplicationGroupIdentifier|sharedContainer|App Group|共享容器', '与签名 entitlements 中的 App Groups 对照，确认共享容器使用线索。'),
+              '密钥链与凭据存储': (r'SecItem(Add|CopyMatching|Update|Delete)|kSecClass|Keychain|keychain|凭据存储|密钥链', '检查 Keychain API 使用点、访问控制标志和存储/读取/删除路径。'),
+              '系统扩展与分享': (r'ExtensionContext|NSExtension|ShareExtension|ActionExtension|FileProvider|BroadcastUploadExtension|扩展', '关联 appex bundle、扩展点声明、主应用与扩展之间的数据交换。'),
+              '并发与异步任务': (r'async|await|Task\.|DispatchQueue|OperationQueue|NSOperation|Continuation|Actor|并发|异步', '检查 Swift concurrency、GCD、OperationQueue、取消和回调路径。'),
+              '崩溃与诊断': (r'Crashlytics|Sentry|MetricKit|MXMetricManager|NSException|SIGABRT|crash|diagnostic|崩溃|诊断', '检查崩溃上报/诊断 SDK 符号和异常处理线索。'),
           }
 
           def safe_name(value):
@@ -776,7 +1028,7 @@ jobs:
               try:
                   proc = subprocess.run(
                       ['r2', '-q', '-A', '-c', f'pdc @ 0x{address:x}', str(binary)],
-                      capture_output=True, text=True, errors='replace', timeout=15
+                      capture_output=True, text=True, errors='replace', timeout=45
                   )
                   text = (proc.stdout or '').strip()
                   if proc.stderr.strip():
@@ -790,8 +1042,9 @@ jobs:
           all_functions, all_strings, feature_groups = [], [], defaultdict(list)
           processed_binaries = 0
           pseudocode_total = 0
-          per_binary_limit = 20
-          max_global_pseudocode = 180
+          per_binary_limit = int(os.environ.get('MAX_PSEUDOCODE_PER_BINARY', '0'))
+          max_global_pseudocode = int(os.environ.get('MAX_PSEUDOCODE_TOTAL', '0'))
+          full_pseudocode = os.environ.get('FULL_PSEUDOCODE', 'true').lower() in {'1','true','yes','on'}
 
           for binary in sorted(p for p in app.rglob('*') if p.is_file()):
               try:
@@ -907,16 +1160,23 @@ jobs:
                       if score > 0:
                           scored.append((score, row, address, cats))
 
-                  if not scored:
+                  if full_pseudocode:
+                      # 完整模式：每个已识别函数都生成 pdc；不只分析命中功能关键词的函数。
+                      score_by_address = {address: (score, cats) for score, row, address, cats in scored}
+                      scored = []
+                      for row, address, raw_func in normalized:
+                          score, cats = score_by_address.get(address, (0, []))
+                          scored.append((score, row, address, cats))
+                  elif not scored:
                       fallback = [x for x in normalized if 32 <= x[0]['size'] <= 12000]
                       fallback.sort(key=lambda x: (x[0]['instructions'], x[0]['size']), reverse=True)
-                      scored = [(1, row, address, []) for row, address, _ in fallback[:10]]
+                      scored = [(1, row, address, []) for row, address, _ in fallback]
 
                   scored.sort(key=lambda x: (x[0], x[1]['instructions'], x[1]['size']), reverse=True)
-                  selected = scored[:per_binary_limit]
+                  selected = scored if per_binary_limit <= 0 else scored[:per_binary_limit]
                   index_rows = []
                   for rank, (score, row, address, cats) in enumerate(selected, 1):
-                      if pseudocode_total >= max_global_pseudocode:
+                      if max_global_pseudocode > 0 and pseudocode_total >= max_global_pseudocode:
                           break
                       if thin_binary is None:
                           pseudo, rc = ('[无法生成该架构的 thin Mach-O 切片；已跳过 pdc。]', 1)
@@ -1017,7 +1277,7 @@ jobs:
               f'- 扫描到的 Mach-O / 架构单元：{processed_binaries}',
               f'- 函数索引记录：{len(all_functions)}',
               f'- 字符串索引记录：{len(all_strings)}',
-              f'- 已尝试生成 pdc 的函数：{pseudocode_total}（全局上限 {max_global_pseudocode}，每个二进制架构单元上限 {per_binary_limit}）',
+              f'- 已尝试生成 pdc 的函数：{pseudocode_total}（完整模式：{full_pseudocode}；全局上限：{("无限制" if max_global_pseudocode == 0 else max_global_pseudocode)}；每个二进制架构单元上限：{("无限制" if per_binary_limit == 0 else per_binary_limit)}）',
               '- 全量函数索引（保留原始引用，不猜测调用方向）：`function_analysis/function_index.csv`',
               '- 二进制字符串索引：`function_analysis/string_index.csv`', '',
               '## 按功能分类的实现线索', ''
@@ -1054,7 +1314,7 @@ jobs:
               '2. 打开对应架构目录的 `decompiled_function_index.csv` 和 `NNN_<地址>.md`，查看 pdc 伪代码。',
               '3. `function_index.csv` 中保留 radare2 原始 `callrefs` / `codexrefs` / `datarefs`；实际直接调用关系以 `callgraph_edges.csv` 的 `pdfj` 指令地址解析结果为准。',
               '4. 如果函数被剥离符号，报告还会使用现有方法候选和本地化文案提供名称级线索，但不会伪装成已绑定的函数调用。',
-              '5. 每个 Mach-O 架构单元最多尝试反编译 20 个高优先级函数，全工作流最多尝试 180 个；完整函数索引仍会继续生成。',
+              '5. 默认完整模式会对已识别函数逐一尝试 pdc；环境变量 MAX_PSEUDOCODE_PER_BINARY / MAX_PSEUDOCODE_TOTAL 可设置正数限额，0 表示不设人工数量上限。',
               '6. 将静态候选与 `ui_analysis/interaction_candidates.csv`、本地化文案、Frida 运行时点击调用栈进行交叉验证。',
               '7. 对 SwiftUI 闭包、协议派发、async/await、泛型特化或 stripped binary，必要时转用 Ghidra/IDA 并在运行时观察。', '',
               '## 结论限制', '',
@@ -1072,7 +1332,7 @@ jobs:
         run: |
           set -euo pipefail
           "$PYTHON" - "$APP_DIR" "$ANALYSIS_DIR" "$WORK_DIR" <<'PY'
-          import csv, json, pathlib, re, shutil, subprocess, sys
+          import csv, json, os, pathlib, re, shutil, subprocess, sys
           from collections import defaultdict
 
           app, root, work = map(pathlib.Path, sys.argv[1:4])
@@ -1110,6 +1370,24 @@ jobs:
               '深链/URL 路由': r'openURL|continueUserActivity|URLComponents|URLScheme|universalLink|DeepLink|深链|URL 路由|通用链接',
               '序列化/反序列化': r'JSONEncoder|JSONDecoder|Codable|PropertyListEncoder|PropertyListDecoder|NSKeyedArchiver|NSKeyedUnarchiver|serialize|deserialize|序列化|反序列化',
               '日志/分析': r'OSLog|Logger|os_log|Analytics|trackEvent|MetricKit|Crashlytics|Sentry|埋点|日志|分析事件',
+              '网页与 WebView': r'WKWebView|UIWebView|WKNavigationDelegate|WKScriptMessageHandler|JavaScriptCore|webView|网页|浏览器',
+              '定位与地图': r'CoreLocation|CLLocationManager|CLGeocoder|MapKit|MKMapView|地理位置|定位|地图',
+              '蓝牙与外设': r'CoreBluetooth|CBCentralManager|CBPeripheral|EAAccessory|ExternalAccessory|蓝牙|外设',
+              '相机与麦克风': r'AVCapture|AVAudioSession|AVAudioRecorder|AVAudioEngine|UIImagePickerController|相机|麦克风|录音|拍摄',
+              '照片与媒体库': r'Photos|PHPhotoLibrary|PHAsset|PhotoKit|PHPicker|照片|相册|媒体库',
+              '联系人与日历': r'Contacts|CNContactStore|EventKit|EKEventStore|联系人|通讯录|日历',
+              '位置以外的传感器': r'CoreMotion|CMMotionManager|CMHeadphoneMotionManager|CMPedometer|传感器|陀螺仪|加速度计',
+              '健康数据': r'HealthKit|HKHealthStore|HKObjectQuery|HKSampleQuery|健康数据',
+              '云同步与 iCloud': r'CloudKit|CKContainer|CKDatabase|NSUbiquitousKeyValueStore|ubiquity|iCloud|云同步',
+              '推送与通知扩展': r'UNNotificationServiceExtension|UNNotificationContentExtension|UNUserNotificationCenter|通知扩展|推送扩展',
+              '小组件与 App Intents': r'WidgetKit|WidgetExtension|AppIntents|AppIntent|TimelineProvider|小组件|快捷指令',
+              '机器学习与视觉': r'CoreML|MLModel|Vision|VNRecognize|VNDetect|NaturalLanguage|NLLanguage|机器学习|图像识别',
+              'AR 与图形': r'ARKit|RealityKit|SceneKit|Metal|CAMetalLayer|MTLDevice|增强现实|渲染',
+              '应用组与共享容器': r'group\.|containerURLForSecurityApplicationGroupIdentifier|sharedContainer|App Group|共享容器',
+              '密钥链与凭据存储': r'SecItem(Add|CopyMatching|Update|Delete)|kSecClass|Keychain|keychain|凭据存储|密钥链',
+              '系统扩展与分享': r'ExtensionContext|NSExtension|ShareExtension|ActionExtension|FileProvider|BroadcastUploadExtension|扩展',
+              '并发与异步任务': r'async|await|Task\.|DispatchQueue|OperationQueue|NSOperation|Continuation|Actor|并发|异步',
+              '崩溃与诊断': r'Crashlytics|Sentry|MetricKit|MXMetricManager|NSException|SIGABRT|crash|diagnostic|崩溃|诊断',
           }
 
           def read_csv(path):
@@ -1188,17 +1466,38 @@ jobs:
                           except Exception: pass
               return None
 
-          def r2_json(binary, command, timeout=15):
+          def parse_json_documents(raw):
+              # radare2 may emit several JSON documents sequentially when several `*j` commands run in one process.
+              decoder = json.JSONDecoder()
+              documents = []
+              index = 0
+              while index < len(raw):
+                  if raw[index] in '[{':
+                      try:
+                          value, end = decoder.raw_decode(raw, index)
+                          documents.append(value)
+                          index = end
+                          continue
+                      except Exception:
+                          pass
+                  index += 1
+              return documents
+
+          def r2_function_bundle(binary, address, timeout=90):
+              # One radare2 process per function collects instructions, CFG, function metadata and local variables.
+              command = f'pdfj @ 0x{address:x}; agfj @ 0x{address:x}; afij @ 0x{address:x}; afvj @ 0x{address:x}'
               try:
                   proc = subprocess.run(
                       ['r2', '-q', '-A', '-c', command, str(binary)],
                       capture_output=True, text=True, errors='replace', timeout=timeout
                   )
-                  return parse_json_output(proc.stdout), proc.returncode, (proc.stderr or '')[-2000:]
+                  docs = parse_json_documents(proc.stdout)
+                  while len(docs) < 4: docs.append(None)
+                  return docs[:4], proc.returncode, (proc.stderr or '')[-4000:]
               except subprocess.TimeoutExpired:
-                  return None, 124, 'radare2 command timed out'
+                  return [None, None, None, None], 124, 'radare2 multi-command analysis timed out'
               except Exception as exc:
-                  return None, 1, str(exc)
+                  return [None, None, None, None], 1, str(exc)
 
           def extract_ops(value):
               if isinstance(value, dict):
@@ -1224,7 +1523,7 @@ jobs:
               if addr:
                   function_lookup[(bkey, akey, addr)] = row
 
-          detail_limit = 180
+          detail_limit = int(os.environ.get('MAX_FUNCTION_DETAILS', '0'))
           selected_rows = []
           for index_path in sorted(fa.glob('*/*/decompiled_function_index.csv')):
               binary_key = index_path.parent.parent.name
@@ -1234,7 +1533,8 @@ jobs:
                   row['_arch_key'] = arch_key
                   row['_index_dir'] = str(index_path.parent)
                   selected_rows.append(row)
-          selected_rows = selected_rows[:180]
+          if detail_limit > 0:
+              selected_rows = selected_rows[:detail_limit]
 
           # Pass 1: obtain each selected function's disassembly and direct call targets.
           cached = {}
@@ -1258,8 +1558,18 @@ jobs:
               addr_int = as_int(address)
               if not addr_int:
                   continue
-              pdf, pdf_rc, pdf_err = r2_json(thin, f'pdfj @ 0x{addr_int:x}')
+              docs, pdf_rc, pdf_err = r2_function_bundle(thin, addr_int)
+              pdf, cfg, function_meta, variable_meta = docs
               ops = extract_ops(pdf)
+              cfg_nodes = []
+              cfg_edges = []
+              cfg_items = cfg if isinstance(cfg, list) else ([cfg] if isinstance(cfg, dict) else [])
+              for cfg_item in cfg_items:
+                  if isinstance(cfg_item, dict):
+                      cfg_nodes.extend(cfg_item.get('blocks', []) if isinstance(cfg_item.get('blocks', []), list) else [])
+                      cfg_edges.extend(cfg_item.get('edges', []) if isinstance(cfg_item.get('edges', []), list) else [])
+              meta_items = function_meta if isinstance(function_meta, list) else ([function_meta] if isinstance(function_meta, dict) else [])
+              var_items = variable_meta if isinstance(variable_meta, list) else ([variable_meta] if isinstance(variable_meta, dict) else [])
               calls, branches, returns, loads, stores = [], [], [], [], []
               for op in ops:
                   if not isinstance(op, dict): continue
@@ -1305,6 +1615,8 @@ jobs:
               cached[key] = {
                   'ops': ops, 'calls': calls, 'branches': branches, 'returns': returns,
                   'loads': loads, 'stores': stores, 'pdf_rc': pdf_rc, 'pdf_err': pdf_err,
+                  'cfg': cfg, 'cfg_nodes': cfg_nodes, 'cfg_edges': cfg_edges,
+                  'function_meta': function_meta, 'variable_meta': variable_meta,
                   'resolved_callees': list(dict.fromkeys(resolved_callees)),
                   'external_calls': list(dict.fromkeys(external_calls)),
                   'selected': selected, 'binary_rel': binary_rel
@@ -1341,6 +1653,14 @@ jobs:
               rel_dir = pathlib.Path(binary_key) / arch_key
               detail_path = detail_root / rel_dir / f'{as_int(address):x}.md'
               detail_path.parent.mkdir(parents=True, exist_ok=True)
+              structured_dir = root / 'cfg_analysis' / rel_dir
+              structured_dir.mkdir(parents=True, exist_ok=True)
+              cfg_json_path = structured_dir / f'{as_int(address):x}.cfg.json'
+              function_json_path = structured_dir / f'{as_int(address):x}.function.json'
+              variables_json_path = structured_dir / f'{as_int(address):x}.variables.json'
+              cfg_json_path.write_text(json.dumps(data['cfg'], ensure_ascii=False, indent=2, default=str), encoding='utf-8')
+              function_json_path.write_text(json.dumps(data['function_meta'], ensure_ascii=False, indent=2, default=str), encoding='utf-8')
+              variables_json_path.write_text(json.dumps(data['variable_meta'], ensure_ascii=False, indent=2, default=str), encoding='utf-8')
 
               lines = [
                   f"# {selected.get('name','unknown function')}", '',
@@ -1363,7 +1683,13 @@ jobs:
                         f"- Return instructions: {len(data['returns'])}",
                         f"- Load/address-generation instructions: {len(data['loads'])}",
                         f"- Store instructions: {len(data['stores'])}",
-                        f"- `pdfj` exit code: {data['pdf_rc']}", '']
+                        f"- CFG basic blocks: {len(data['cfg_nodes'])}",
+                        f"- CFG edges: {len(data['cfg_edges'])}",
+                        f"- Local-variable metadata entries: {len(data['variable_meta']) if isinstance(data['variable_meta'], (list,dict)) else 0}",
+                        f"- `pdfj` / CFG / function metadata exit code: {data['pdf_rc']}",
+                        f"- CFG JSON: `{cfg_json_path.relative_to(root)}`",
+                        f"- Function metadata JSON: `{function_json_path.relative_to(root)}`",
+                        f"- Variable metadata JSON: `{variables_json_path.relative_to(root)}`", '']
               lines += ['### Branch sites', '']
               lines += [f"- `{x['address']}`: `{x['text']}` -> jump `{hex_addr(x['jump']) or x['jump']}` / fall-through `{hex_addr(x['fail']) or x['fail']}`" for x in data['branches']] or ['- No branch instruction decoded.']
               lines += ['', '### Call sites', '']
@@ -1390,6 +1716,8 @@ jobs:
                   'name': selected.get('name',''), 'size': base.get('size', selected.get('size','')),
                   'instructions': selected.get('instructions',''), 'call_count': len(data['calls']),
                   'branch_count': len(data['branches']), 'return_count': len(data['returns']),
+                  'cfg_block_count': len(data['cfg_nodes']), 'cfg_edge_count': len(data['cfg_edges']),
+                  'variable_metadata_count': len(data['variable_meta']) if isinstance(data['variable_meta'], (list,dict)) else 0,
                   'load_count': len(data['loads']), 'store_count': len(data['stores']),
                   'incoming_direct_calls': len(callers), 'outgoing_direct_calls': len(callees),
                   'categories': ';'.join(categories), 'direct_call_targets': direct_targets,
@@ -1411,7 +1739,7 @@ jobs:
                     ['binary','arch','caller_address','caller','callee_address','callee','call_site','evidence'])
           write_csv(fa / 'function_detail_index.csv', detail_rows,
                     ['binary','arch','address','name','size','instructions','call_count','branch_count','return_count',
-                     'load_count','store_count','incoming_direct_calls','outgoing_direct_calls','categories',
+                     'cfg_block_count','cfg_edge_count','variable_metadata_count','load_count','store_count','incoming_direct_calls','outgoing_direct_calls','categories',
                      'direct_call_targets','detail_file'])
           write_csv(fa / 'feature_function_map.csv', feature_rows,
                     ['feature','binary','arch','function','address','evidence_sources','direct_call_targets',
@@ -1427,13 +1755,17 @@ jobs:
               '> `pdc` 是近似反编译；功能分类来自函数名、直接被调用符号、字符串、调用指令和伪代码匹配。',
               '> 没有足够证据时明确标注，不用通用模板伪造实现。', '',
               '## Coverage', '',
-              f'- Function detail files: {len(detail_rows)} (global detail limit {detail_limit})',
+              f'- Function detail files: {len(detail_rows)} (global detail limit: {("unlimited" if detail_limit == 0 else detail_limit)})',
               f'- Direct call graph edges: {len(edges)}',
+              f'- CFG blocks: {sum(x["cfg_block_count"] for x in detail_rows)}',
+              f'- CFG edges: {sum(x["cfg_edge_count"] for x in detail_rows)}',
               f'- Feature-to-function associations: {len(feature_rows)}',
               f'- `pdfj` failures / empty outputs: {len(detail_errors)}',
               '- Function detail index: `function_analysis/function_detail_index.csv`',
               '- Direct call graph: `function_analysis/callgraph_edges.csv`',
               '- Feature/function evidence map: `function_analysis/feature_function_map.csv`',
+              '- CFG JSON / function metadata / local variables: `cfg_analysis/`',
+              '- CFG block/edge totals are static graph data, not observed runtime paths.',
               '- Disassembly failures: `function_analysis/pdfj_failures.csv`', ''
           ]
           coverage_rows = []
@@ -1445,7 +1777,7 @@ jobs:
               dossier += [f'## {feature}', '']
               if not rows:
                   dossier += ['**未发现可直接关联的已反编译函数。**',
-                              '可能原因：该功能不存在、符号被剥离、当前函数选择上限未覆盖、实现位于未扫描组件/服务端，或静态特征不足。', '']
+                              '可能原因：该功能不存在、符号被剥离、实现位于未扫描组件/服务端，或静态特征不足。', '']
                   continue
               dossier += [f'- Associated function records: {len(unique_functions)}', '']
               seen = set()
@@ -1484,6 +1816,85 @@ jobs:
           (fa / 'FEATURE_IMPLEMENTATION_DOSSIERS.md').write_text('\n'.join(dossier), encoding='utf-8')
           write_csv(fa / 'feature_coverage.csv', coverage_rows, ['feature','function_count','status'])
           print(f'Function details: {len(detail_rows)}; direct call graph edges: {len(edges)}; feature links: {len(feature_rows)}')
+          PY
+
+      - name: Correlate binary strings, URL literals and secret-like indicators
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$PYTHON" - "$ANALYSIS_DIR" <<'PY'
+          import csv, json, pathlib, re, sys
+          from urllib.parse import urlsplit
+
+          root=pathlib.Path(sys.argv[1])
+          fa=root/'function_analysis'
+          source=fa/'string_index.csv'
+          out=root/'string_analysis'
+          out.mkdir(parents=True,exist_ok=True)
+          rows=[]
+          if source.is_file():
+              with source.open(encoding='utf-8-sig',newline='') as f: rows=list(csv.DictReader(f))
+
+          secret_patterns=[
+              ('private_key_material',re.compile(r'-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----',re.I)),
+              ('jwt_like_value',re.compile(r'\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b')),
+              ('bearer_credential',re.compile(r'\bBearer\s+[A-Za-z0-9._~+/=-]{12,}',re.I)),
+              ('aws_access_key_id',re.compile(r'\bAKIA[0-9A-Z]{16}\b')),
+              ('generic_api_key_assignment',re.compile(r'(?i)(?:api[_-]?key|access[_-]?token|client[_-]?secret|password)\s*[:=]\s*[\"\']?([A-Za-z0-9_./+=-]{16,})')),
+              ('github_token_like',re.compile(r'\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{30,})\b'))
+          ]
+          url_re=re.compile(r'https?://[^\s\"\'<>\\\\)]+',re.I)
+          indicator_rows=[]
+          secret_rows=[]
+          for row in rows:
+              value=row.get('string','')
+              for category,pattern in secret_patterns:
+                  if pattern.search(value):
+                      secret_rows.append({'binary':row.get('binary',''),'arch':row.get('arch',''),
+                                          'address':row.get('address',''),'indicator':category,
+                                          'action':'manual review; raw value intentionally omitted'})
+              for match in url_re.findall(value):
+                  candidate=match.rstrip('.,;)]}')
+                  try:
+                      parsed=urlsplit(candidate)
+                      if not parsed.scheme or not parsed.hostname: continue
+                      path=parsed.path or '/'
+                      path='/'.join('<redacted>' if len(seg)>48 or re.fullmatch(r'[A-Fa-f0-9_-]{28,}',seg) else seg for seg in path.split('/'))
+                      indicator_rows.append({'binary':row.get('binary',''),'arch':row.get('arch',''),
+                                             'address':row.get('address',''),'scheme':parsed.scheme.lower(),
+                                             'host':parsed.hostname.lower(),'path':path,
+                                             'query_or_fragment_present':bool(parsed.query or parsed.fragment),
+                                             'userinfo_present':bool(parsed.username or parsed.password)})
+                  except Exception: pass
+
+          def write_csv(path,data,fields):
+              with path.open('w',encoding='utf-8-sig',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames=fields,extrasaction='ignore'); w.writeheader(); w.writerows(data)
+          write_csv(out/'sanitized_url_literals.csv',indicator_rows,
+                    ['binary','arch','address','scheme','host','path','query_or_fragment_present','userinfo_present'])
+          write_csv(out/'secret_like_indicators.csv',secret_rows,
+                    ['binary','arch','address','indicator','action'])
+
+          # API / security family index: count references without copying candidate values.
+          families={
+              'networking':r'URLSession|NSURLSession|CFNetwork|NWConnection|Network.framework|Alamofire|AFNetworking|URLRequest|HTTP',
+              'keychain':r'SecItem(Add|CopyMatching|Update|Delete)|kSecClass|Keychain',
+              'cryptography':r'CryptoKit|CommonCrypto|CCCrypt|SecKey|CC_SHA|HMAC|AES|RSA|SHA256',
+              'tls_and_trust':r'SecTrust|SecPolicy|NSURLAuthenticationMethodServerTrust|TrustKit|pinning|TLS|SSL',
+              'web_content':r'WKWebView|WKScriptMessageHandler|JavaScriptCore|WebKit',
+              'database':r'SQLite|sqlite3_|CoreData|NSPersistent|Realm|GRDB',
+              'telemetry':r'OSLog|MetricKit|Crashlytics|Sentry|Analytics|Telemetry'
+          }
+          counts=[]
+          for family,pattern in families.items():
+              hits=[r for r in rows if re.search(pattern,r.get('string',''),re.I)]
+              counts.append({'family':family,'matching_string_count':len(hits),
+                             'binary_count':len({x.get('binary','') for x in hits})})
+          with (out/'api_family_summary.json').open('w',encoding='utf-8') as f:
+              json.dump({'url_literal_count':len(indicator_rows),'secret_like_indicator_count':len(secret_rows),
+                         'api_families':counts,
+                         'note':'Only sanitized URL components and indicator counts are emitted. Query strings, fragments, userinfo, and secret candidate values are not written.'},f,ensure_ascii=False,indent=2)
+          print(f'URL literals: {len(indicator_rows)}; secret-like indicators (values redacted): {len(secret_rows)}')
           PY
 
       - name: Generate runtime UI inspector and capture instructions
@@ -1534,11 +1945,19 @@ jobs:
                 alpha: null,
                 accessibilityIdentifier: valueOf(view, 'accessibilityIdentifier'),
                 accessibilityLabel: valueOf(view, 'accessibilityLabel'),
+                accessibilityHint: valueOf(view, 'accessibilityHint'),
+                accessibilityValue: valueOf(view, 'accessibilityValue'),
+                accessibilityTraits: safeString((function () { try { return view.accessibilityTraits(); } catch (_) { return ''; } })()),
+                userInteractionEnabled: false,
+                tag: null,
+                controlValue: null,
                 text: '',
                 children: []
               };
               try { node.hidden = !!view.isHidden(); } catch (_) {}
               try { node.alpha = Number(view.alpha()); } catch (_) {}
+              try { node.userInteractionEnabled = !!view.isUserInteractionEnabled(); } catch (_) {}
+              try { node.tag = Number(view.tag()); } catch (_) {}
 
               var cls = node.class;
               try {
@@ -1546,6 +1965,12 @@ jobs:
                   node.text = valueOf(view, 'text');
                 } else if (cls.indexOf('UIButton') !== -1) {
                   node.text = valueOf(view, 'currentTitle');
+                } else if (cls.indexOf('UISwitch') !== -1) {
+                  node.controlValue = !!view.isOn();
+                } else if (cls.indexOf('UISlider') !== -1 || cls.indexOf('UIStepper') !== -1) {
+                  node.controlValue = Number(view.value());
+                } else if (cls.indexOf('UISegmentedControl') !== -1) {
+                  node.controlValue = Number(view.selectedSegmentIndex());
                 }
               } catch (_) {}
 
@@ -1663,6 +2088,49 @@ jobs:
               }
             });
 
+            hookMethod('UIViewController', '- dismissViewControllerAnimated:completion:', {
+              onEnter: function (args) {
+                try {
+                  var vc = new ObjC.Object(args[0]);
+                  send({ type: 'navigation_dismiss', viewController: vc.$className });
+                } catch (_) {}
+              }
+            });
+
+            hookMethod('UINavigationController', '- popViewControllerAnimated:', {
+              onEnter: function (args) {
+                try {
+                  var nav = new ObjC.Object(args[0]);
+                  var top = nav.topViewController();
+                  send({ type: 'navigation_pop', fromViewController: top ? top.$className : '' });
+                } catch (_) {}
+              }
+            });
+
+            hookMethod('UITabBarController', '- setSelectedIndex:', {
+              onEnter: function (args) {
+                try {
+                  var tab = new ObjC.Object(args[0]);
+                  var index = args[2].toInt32();
+                  var controllers = tab.viewControllers();
+                  var target = (controllers && index >= 0 && index < Number(controllers.count()))
+                    ? controllers.objectAtIndex_(index) : null;
+                  send({ type: 'tab_selected', selectedIndex: index,
+                         viewController: target ? target.$className : '' });
+                } catch (_) {}
+              }
+            });
+
+            hookMethod('UIPageViewController', '- setViewControllers:direction:animated:completion:', {
+              onEnter: function (args) {
+                try {
+                  var controllers = new ObjC.Object(args[2]);
+                  var first = Number(controllers.count()) > 0 ? controllers.objectAtIndex_(0) : null;
+                  send({ type: 'page_transition', viewController: first ? first.$className : '' });
+                } catch (_) {}
+              }
+            });
+
             console.log('[*] Initial UI snapshot');
             dumpWindows('initial');
             console.log('[+] Runtime UI inspector ready. Interact with the app to collect events.');
@@ -1683,7 +2151,8 @@ jobs:
           - ViewController appearance events;
           - UIControl action selector, target class, sender details and native call stack;
           - UIGestureRecognizer state changes and call stack (supplementary for SwiftUI/custom gestures);
-          - UINavigationController push and UIViewController present transitions.
+          - UINavigationController push/pop, UIViewController present/dismiss, tab selection and page transitions;
+          - accessibility values, control values (switch/slider/stepper/segmented control), and interaction state.
 
           Example usage on a computer that already has a compatible Frida setup and a test
           device/app process:
@@ -1750,22 +2219,35 @@ jobs:
               '- 功能到函数的证据映射：`function_analysis/feature_function_map.csv`',
               '- 功能覆盖统计：`function_analysis/feature_coverage.csv`',
               '- 反汇编失败记录：`function_analysis/pdfj_failures.csv`',
+              '- 控制流图、函数元信息和局部变量：`cfg_analysis/`',
               '- 逐功能实现档案：`function_analysis/FEATURE_IMPLEMENTATION_DOSSIERS.md`',
-              '- 功能映射索引：`feature_map.csv`', '',
+              '- 功能映射索引：`feature_map.csv`',
+              '- 全量 bundle / 文件 / SHA-256 清单：`bundle_audit/file_inventory.csv`、`bundle_audit/bundle_inventory.json`',
+              '- 资源类型和文件清单：`resources/resource_type_summary.json`、`resources/resource_inventory.csv`',
+              '- Assets.car 元数据：`resources/asset_catalog_analysis.json` 及生成的 catalog JSON',
+              '- PrivacyInfo.xcprivacy：`bundle_audit/privacy_manifest_summary.json`',
+              '- 代码签名和 entitlements：`signing/code_signature_audit.json`、`signing/entitlements.json`',
+              '- Provisioning Profile 摘要：`signing/provisioning_profile_summary.json`',
+              '- 动态库依赖 / Loader 命令：`dependencies/linked_libraries.csv`、`dependencies/loader_metadata.csv`',
+              '- URL 常量（已剔除 userinfo/query/fragment）：`string_analysis/sanitized_url_literals.csv`',
+              '- 疑似密钥指示器（不输出原始值）：`string_analysis/secret_like_indicators.csv`',
+              '- API 家族线索统计：`string_analysis/api_family_summary.json`', '',
               '## 6. 动态 UI 检查',
               '- Frida 检查脚本：`runtime_ui/frida_ui_inspector.js`',
               '- 使用说明：`runtime_ui/README_RUNTIME_CAPTURE.md`',
               '- GitHub 托管 Runner 不会自动连接个人 iPhone，因此本次静态工作流不会生成真实运行截图。', '',
-              '## 7. 本工作流明确不收集的内容',
-              '- 不复制或提取图片、字体、音频、视频及 Assets.car rendition。',
-              '- 不提取域名、URL、API 路径、请求参数或网络流量。',
-              '- 不上传原始 IPA 或原始 Mach-O 二进制。', '',
+              '## 7. 数据范围与隐私处理',
+              '- 资源清单记录路径、类型、大小和 SHA-256；Assets.car 仅尝试提取目录元数据，不导出渲染后的图像内容。',
+              '- URL 常量只输出 scheme、host 和经过清理的 path；query、fragment、userinfo 不会写入 URL 报告。',
+              '- 疑似密钥只记录类型、所在二进制和地址，不输出候选值；仍应人工检查原始字符串索引。',
+              '- 本工作流不抓取运行时网络流量，也不上传原始 IPA 或原始 Mach-O。', '',
               '## 8. 分析限制',
               '- SwiftUI/UIKit 动态创建的界面，无法保证仅凭 IPA 静态还原完整 View 层级。',
               '- 符号剥离、混淆、优化、加密和运行时生成代码会减少可识别的类与方法。',
               '- 不能从 IPA 完整恢复原始源码、注释、变量名或服务端实现。',
               '- 按钮真实行为、页面状态和功能调用顺序，需要在可运行的授权设备/模拟环境中动态验证。',
               '- pdc 伪代码属于反编译近似结果；功能档案以函数地址、调用引用、字符串引用和指令级分支证据为依据。',
+              '- 默认完整模式会逐一尝试所有已识别函数的 pdc 与详细指令分析；大型 IPA 可能达到 Runner 超时或磁盘限制。',
               '- 调用图只包含反汇编中可解析到函数地址的直接调用；间接调用可能无法解析。',
               '- 分支指令只说明程序可能经过的控制流，不证明该分支在一次具体运行中已执行。',
               '- 工具无法恢复原始源码、注释、准确变量名或未包含在客户端 IPA 中的服务端实现。', '',
@@ -1784,7 +2266,11 @@ jobs:
             echo '- Full function index: `function_analysis/function_index.csv`'
             echo '- Feature dossiers: `function_analysis/FEATURE_IMPLEMENTATION_DOSSIERS.md`'
             echo '- Function call graph: `function_analysis/callgraph_edges.csv`'
-            echo '- Runtime inspector: `runtime_ui/frida_ui_inspector.js` (includes tap call stacks)'
+            echo '- Runtime inspector: `runtime_ui/frida_ui_inspector.js` (tap call stacks, pop/dismiss, tabs and page transitions)'
+            echo '- Bundle/signing/privacy audit: `bundle_audit/`, `signing/`'
+            echo '- Resources and asset metadata: `resources/`'
+            echo '- Dependency/load-command graph: `dependencies/`'
+            echo '- Sanitized URL and secret indicators: `string_analysis/`'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload UI and feature analysis
