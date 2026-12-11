@@ -50,7 +50,7 @@ jobs:
           path: |
             ~/Library/Caches/Homebrew
             ~/.local/venvs/ipa-reverse
-          key: macos-15-intel-ipa-tools-radare2-ipsw-r2pipe-1.9.8-v3
+          key: macos-15-intel-ipa-tools-radare2-ipsw-r2pipe-1.9.8-v4
 
       - name: Install native macOS reverse-engineering toolchain
         shell: bash
@@ -61,15 +61,79 @@ jobs:
           export HOMEBREW_NO_ANALYTICS=1
 
           command -v brew >/dev/null 2>&1 || { echo '::error::Homebrew is unavailable on this macOS runner.'; exit 1; }
-          brew install coreutils radare2
-          if ! command -v ipsw >/dev/null 2>&1; then
-            brew install blacktop/tap/ipsw
-          fi
 
           mkdir -p "$HOME/.local/bin" "$HOME/.local/venvs" "$HOME/.cache/pip"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.local/bin:$PATH"
           export PIP_CACHE_DIR="$HOME/.cache/pip"
+
+          # Remove stale preinstalled third-party taps that can break Homebrew's
+          # tap/formula discovery even when those packages are unrelated.
+          # ipsw is deliberately NOT installed from blacktop/tap (see below).
+          brew untap hashicorp/tap >/dev/null 2>&1 || true
+          brew untap blacktop/tap >/dev/null 2>&1 || true
+
+          # Install only missing official Homebrew formulae. coreutils provides gtimeout.
+          brew_packages=()
+          command -v gtimeout >/dev/null 2>&1 || brew_packages+=(coreutils)
+          command -v r2 >/dev/null 2>&1 || brew_packages+=(radare2)
+          if [[ "${#brew_packages[@]}" -gt 0 ]]; then
+            brew install "${brew_packages[@]}"
+          fi
+
+          # Install the ipsw CLI from the upstream GitHub release assets,
+          # not from the third-party Homebrew tap. This avoids tap trust, cask/formula
+          # name collisions and the optional ipsw-frida formula dependency.
+          # Use the local pinned-path install check so an unrelated stale ipsw on PATH
+          # cannot silently bypass the verified release binary.
+          if [[ ! -x "$HOME/.local/bin/ipsw" ]]; then
+            release_json="$(mktemp)"
+            ipsw_tmp="$(mktemp -d)"
+            trap 'rm -f "$release_json"; rm -rf "$ipsw_tmp"' EXIT
+            curl --fail --silent --show-error --location --retry 3 --retry-all-errors \
+              -H 'Accept: application/vnd.github+json' \
+              https://api.github.com/repos/blacktop/ipsw/releases/latest -o "$release_json"
+
+            read -r ipsw_version ipsw_asset_name ipsw_asset_url ipsw_checksums_url < <(
+              python3 - "$release_json" <<'PYIPSWMETA'
+          import json, re, sys
+          with open(sys.argv[1], encoding='utf-8') as f:
+              release = json.load(f)
+          assets = release.get('assets', [])
+          binaries = [a for a in assets if re.fullmatch(r'ipsw_[^/]+_macOS_universal\.tar\.gz', a.get('name', ''))]
+          checksums = [a for a in assets if a.get('name') == 'checksums.txt']
+          if not binaries:
+              raise SystemExit('No universal macOS ipsw CLI archive found in the latest stable release.')
+          if not checksums:
+              raise SystemExit('The latest ipsw release has no checksums.txt asset; refusing an unverified download.')
+          binary = binaries[0]
+          print(release.get('tag_name', 'unknown'), binary['name'], binary['browser_download_url'], checksums[0]['browser_download_url'])
+          PYIPSWMETA
+            )
+
+            ipsw_archive="$ipsw_tmp/$ipsw_asset_name"
+            curl --fail --silent --show-error --location --retry 3 --retry-all-errors \
+              "$ipsw_asset_url" -o "$ipsw_archive"
+            curl --fail --silent --show-error --location --retry 3 --retry-all-errors \
+              "$ipsw_checksums_url" -o "$ipsw_tmp/checksums.txt"
+
+            expected_sha="$(awk -v name="$ipsw_asset_name" '{ n=$2; sub(/^\*/, "", n); if (n == name) { print $1; exit } }' "$ipsw_tmp/checksums.txt")"
+            [[ "$expected_sha" =~ ^[[:xdigit:]]{64}$ ]] || {
+              echo '::error::Could not find a valid SHA-256 checksum for the ipsw archive.'
+              exit 1
+            }
+            printf '%s  %s\n' "$expected_sha" "$ipsw_archive" | shasum -a 256 -c -
+
+            mkdir "$ipsw_tmp/extracted"
+            tar -xzf "$ipsw_archive" -C "$ipsw_tmp/extracted"
+            ipsw_binary="$(find "$ipsw_tmp/extracted" -type f -name ipsw -print -quit)"
+            [[ -n "$ipsw_binary" && -f "$ipsw_binary" ]] || {
+              echo '::error::The verified ipsw archive did not contain the ipsw CLI binary.'
+              exit 1
+            }
+            install -m 755 "$ipsw_binary" "$HOME/.local/bin/ipsw"
+            echo "Installed ipsw CLI ${ipsw_version} from the verified universal macOS release asset."
+          fi
 
           R2PIPE_VENV="$HOME/.local/venvs/ipa-reverse"
           if [[ ! -x "$R2PIPE_VENV/bin/python" ]]; then
@@ -131,7 +195,7 @@ jobs:
           path: |
             ~/Library/Caches/Homebrew
             ~/.local/venvs/ipa-reverse
-          key: macos-15-intel-ipa-tools-radare2-ipsw-r2pipe-1.9.8-v3
+          key: macos-15-intel-ipa-tools-radare2-ipsw-r2pipe-1.9.8-v4
 
       - name: Find root IPA and extract the main app
         shell: bash
