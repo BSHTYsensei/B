@@ -1,8 +1,7 @@
 name: iOS App UI and Feature Reverse Analysis
 
 on:
-  push:
-    
+  # 手动启动：避免每次 push 都消耗私有仓库的 GitHub Free 月度分钟数。
   workflow_dispatch:
 
 permissions:
@@ -16,7 +15,8 @@ concurrency:
 jobs:
   reverse-analysis:
     name: Analyze UI structure and app implementation
-    # GitHub-hosted Ubuntu；标准 Runner 实际资源取决于仓库可见性与计划。
+    # 仅使用 GitHub Free 可用的标准托管 Runner；不依赖 self-hosted 或 Larger Runner。
+    # 私有仓库标准 Linux 通常为 2 vCPU / 8 GB；公开仓库标准 Linux 通常为 4 vCPU / 16 GB。
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
@@ -49,7 +49,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          BUILD_JOBS="$(nproc)"
+          CPU_JOBS="$(nproc)"
+          MEM_AVAILABLE_KB="$(awk '/MemAvailable/ {print $2; exit}' /proc/meminfo)"
+          MEM_JOBS=$(( MEM_AVAILABLE_KB / (2 * 1024 * 1024) )) # about 2 GiB per compile job
+          (( MEM_JOBS < 1 )) && MEM_JOBS=1
+          BUILD_JOBS=$(( CPU_JOBS < MEM_JOBS ? CPU_JOBS : MEM_JOBS ))
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             ca-certificates curl git xz-utils unzip zip file jq \
@@ -123,7 +127,10 @@ jobs:
             echo '### Linux toolchain / host capacity'
             echo "- OS: $(. /etc/os-release && echo "$PRETTY_NAME")"
             echo "- CPU threads: $(nproc)"
+            echo "- Build parallel jobs (CPU/RAM bounded): $BUILD_JOBS"
             echo "- RAM: $(awk '/MemTotal/ {printf "%.1f GiB", $2/1024/1024}' /proc/meminfo)"
+            echo '- Runner: standard GitHub-hosted Ubuntu; no self-hosted/Larger Runner required'
+            echo '- Billing note: standard runner minutes are free for public repositories; private GitHub Free repositories use the monthly included Actions minutes'
             echo "- Disk: $(df -h "$GITHUB_WORKSPACE" | awk 'NR==2 {print $2 " total, " $4 " available"}')"
             echo "- LLVM lipo: $(lipo --version 2>&1 | head -n 1)"
             echo "- LLVM objdump: $(llvm-objdump --version 2>&1 | head -n 1)"
@@ -242,7 +249,7 @@ jobs:
           mkdir -p "$ANALYSIS_DIR/metadata" "$ANALYSIS_DIR/ui_analysis/localized_text"
 
           "$PYTHON" - "$APP_DIR" "$ANALYSIS_DIR/metadata" "$ANALYSIS_DIR/ui_analysis" <<'PY'
-          import json, pathlib, plistlib, sys
+          import json, pathlib, plistlib, re, sys
           app = pathlib.Path(sys.argv[1])
           meta_out = pathlib.Path(sys.argv[2])
           ui_out = pathlib.Path(sys.argv[3])
@@ -320,8 +327,17 @@ jobs:
                   pairs = re.findall(r'"((?:\\.|[^"\\])*)"\s*=\s*"((?:\\.|[^"\\])*)"\s*;', text)
                   if pairs:
                       def unescape(value):
-                          try: return json.loads('"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"')
-                          except Exception: return value
+                          escapes = {'n': '\n', 'r': '\r', 't': '\t', 'b': '\b', 'f': '\f', '"': '"', "'": "'", '\\': '\\'}
+                          def replace_escape(match):
+                              code = match.group(1)
+                              if code.startswith('U') and len(code) == 5:
+                                  try: return chr(int(code[1:], 16))
+                                  except ValueError: return code
+                              if code.isdigit():
+                                  try: return chr(int(code, 8))
+                                  except ValueError: return code
+                              return escapes.get(code, code)
+                          return re.sub(r'\\(U[0-9A-Fa-f]{4}|[0-7]{1,3}|.)', replace_escape, value)
                       parsed = {unescape(k): unescape(v) for k, v in pairs}
               if parsed is not None:
                   target.write_text(json.dumps(parsed, ensure_ascii=False, indent=2, default=str), encoding='utf-8')
@@ -697,8 +713,8 @@ jobs:
             read -r -a arch_array <<< "$archs"
             for arch in "${arch_array[@]}"; do
               safe_arch="$(printf '%s' "$arch" | tr -cd 'A-Za-z0-9_-')"
-              # radare2 必须读取当前架构的 thin Mach-O。单架构文件本身已经是 thin，直接复制；
-              # 只有包含多个架构的 fat binary 才能使用 lipo -thin。
+              # radare2 必须读取当前架构的 thin Mach-O。单架构文件本身已经是 thin，使用符号链接避免占用第二份磁盘空间；
+              # 只有包含多个架构的 fat binary 才使用 lipo -thin 生成切片。
               thin_dir="$WORK_DIR/thin_macho/$safe_name"
               thin_binary="$thin_dir/$safe_arch"
               mkdir -p "$thin_dir"
@@ -706,7 +722,7 @@ jobs:
               if [[ ! -s "$thin_binary" ]] || [[ "$existing_thin_archs" != "$arch" ]]; then
                 rm -f "$thin_binary"
                 if [[ "${#arch_array[@]}" -eq 1 ]]; then
-                  cp "$binary" "$thin_binary"
+                  ln -s "$binary" "$thin_binary"
                 elif ! lipo -thin "$arch" "$binary" -output "$thin_binary"; then
                   echo "::warning::无法从 fat Mach-O 提取架构 $arch，跳过该架构：$relative"
                   rm -f "$thin_binary"
@@ -1103,7 +1119,7 @@ jobs:
               return 0
 
           def prepare_thin_binary(source, arch, target):
-              """Return an architecture-specific Mach-O. Copy thin inputs; slice only fat inputs."""
+              """Return an architecture-specific Mach-O. Symlink thin inputs; slice only fat inputs."""
               source = pathlib.Path(source)
               target = pathlib.Path(target)
               if not source.is_file():
@@ -1128,7 +1144,7 @@ jobs:
               if arch not in source_arches:
                   return None
               if len(source_arches) == 1:
-                  shutil.copy2(source, target)
+                  target.symlink_to(source.resolve())
                   return target
 
               result = subprocess.run(['lipo', '-thin', arch, str(source), '-output', str(target)],
@@ -1593,7 +1609,7 @@ jobs:
               return f'0x{n:x}' if n else ''
 
           def prepare_thin_binary(source, arch, target):
-              """Return an architecture-specific Mach-O. Copy thin inputs; slice only fat inputs."""
+              """Return an architecture-specific Mach-O. Symlink thin inputs; slice only fat inputs."""
               source = pathlib.Path(source)
               target = pathlib.Path(target)
               if not source.is_file():
@@ -1617,7 +1633,7 @@ jobs:
               if arch not in source_arches:
                   return None
               if len(source_arches) == 1:
-                  shutil.copy2(source, target)
+                  target.symlink_to(source.resolve())
                   return target
               result = subprocess.run(['lipo', '-thin', arch, str(source), '-output', str(target)],
                                       capture_output=True, text=True, timeout=30)
@@ -2474,7 +2490,8 @@ jobs:
               '- pdc 伪代码属于反编译近似结果；功能档案以函数地址、调用引用、字符串引用和指令级分支证据为依据。',
               '- 性能优化：工具链缓存、每个架构只做一次全局 radare2 分析、逐函数使用 `af` 定点分析、Mach-O 魔数清单复用、按实际 CPU/RAM 自动并行。',
               '- 默认完整模式会逐一尝试所有已识别函数的 pdc 与详细指令分析；大型 IPA 仍可能达到 Runner 磁盘或内存限制。',
-              '- Job 时间上限为 6 小时（360 分钟），使用 GitHub 托管的 Ubuntu 24.04；CPU、RAM 和临时磁盘空间由 GitHub 标准 Runner 提供。',
+              '- Job 时间上限为 6 小时（360 分钟），使用 GitHub Free 可用的标准托管 Ubuntu 24.04；不需要自托管设备或付费 Larger Runner。',
+              '- 工作流仅由 workflow_dispatch 手动启动，避免每次 push 自动消耗私有仓库的月度 Actions 分钟数；分析产物保留 1 天以降低存储占用。',
               '- 标准 Runner 资源随仓库类型变化：公开仓库通常为 4 vCPU / 16 GB RAM，私有仓库通常为 2 vCPU / 8 GB RAM；请以当前 GitHub Runner 文档及运行日志为准。',
               '- Linux 使用 ipsw、radare2、LLVM 和 OpenSSL；Apple codesign 的信任链/平台策略验证及 ibtool NIB 对象层级解码不在 Linux 等价能力范围内。',
               '- 调用图只包含反汇编中可解析到函数地址的直接调用；间接调用可能无法解析。',
@@ -2502,11 +2519,12 @@ jobs:
             echo '- Sanitized URL and secret indicators: `string_analysis/`'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload UI and feature analysis
+      - name: Upload UI and feature analysis (including partial diagnostics)
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ios-app-deep-reverse-analysis
           path: .ipa-reverse-work/analysis/
-          if-no-files-found: error
+          if-no-files-found: warn
           compression-level: 1
-          retention-days: 14
+          retention-days: 1
