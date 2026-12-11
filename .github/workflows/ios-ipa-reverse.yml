@@ -16,8 +16,8 @@ jobs:
   reverse-analysis:
     name: Analyze UI structure and app implementation
     # 24 小时任务需要已注册的 macOS self-hosted Runner；GitHub-hosted macOS 最长 6 小时。
-    runs-on: [self-hosted, macOS]
-    timeout-minutes: 1440
+    runs-on: [macOS]
+    timeout-minutes: 360
     env:
       WORK_DIR: ${{ github.workspace }}/.ipa-reverse-work
       FULL_DISASSEMBLY: 'true'
