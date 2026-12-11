@@ -1,0 +1,2883 @@
+name: iOS App UI and Feature Reverse Analysis
+
+on:
+  # 手动启动：避免每次 push 都消耗私有仓库的 GitHub Free 月度分钟数。
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ipa-ui-reverse-${{ github.ref }}
+  # 不因新 push 自动杀掉正在进行的深度分析。
+  cancel-in-progress: false
+
+jobs:
+  reverse-analysis:
+    name: Analyze UI structure and app implementation
+    # 仅使用 GitHub Free 可用的标准托管 Runner；不依赖 self-hosted 或 Larger Runner。
+    # 私有仓库标准 Linux 通常为 2 vCPU / 8 GB；公开仓库标准 Linux 通常为 4 vCPU / 16 GB。
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      WORK_DIR: ${{ github.workspace }}/.ipa-reverse-work
+      FULL_DISASSEMBLY: 'true'
+      FULL_PSEUDOCODE: 'true'
+      MAX_PSEUDOCODE_PER_BINARY: '0' # 0 = no artificial per-binary limit
+      MAX_PSEUDOCODE_TOTAL: '0'      # 0 = no artificial global limit
+      MAX_FUNCTION_DETAILS: '0'     # 0 = detail every successfully indexed function
+      MAX_PARALLEL_DECOMPILERS: '0' # 0 = auto-detect CPU and available RAM
+      MAX_PARALLEL_FUNCTION_DETAILS: '0' # 0 = auto-detect CPU and available RAM
+      PYTHONUNBUFFERED: '1'
+      REDACT_APP_IDENTITY: 'true'
+      R2_ANALYSIS_TIMEOUT_SECONDS: '180' # Framework/extension slice timeout.
+      R2_MAIN_ANALYSIS_TIMEOUT_SECONDS: '600' # Give the primary executable a longer analysis window.
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          lfs: true
+          persist-credentials: false
+
+      - name: Restore cached reverse-engineering toolchain
+        uses: actions/cache/restore@v4
+        id: re-tool-cache
+        with:
+          path: ~/.local
+          key: ubuntu-24.04-ipa-tools-radare2-6.2.6-ipsw-r2pipe-1.9.8-v2
+
+      - name: Install Linux reverse-engineering toolchain (maximum parallel build)
+        shell: bash
+        run: |
+          set -euo pipefail
+          CPU_JOBS="$(nproc)"
+          MEM_AVAILABLE_KB="$(awk '/MemAvailable/ {print $2; exit}' /proc/meminfo)"
+          MEM_JOBS=$(( MEM_AVAILABLE_KB / (2 * 1024 * 1024) )) # about 2 GiB per compile job
+          (( MEM_JOBS < 1 )) && MEM_JOBS=1
+          BUILD_JOBS=$(( CPU_JOBS < MEM_JOBS ? CPU_JOBS : MEM_JOBS ))
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git xz-utils unzip zip file jq \
+            python3 python3-venv python3-pip \
+            build-essential cmake meson ninja-build pkg-config \
+            llvm clang lld libclang-dev libmagic1 libmagic-dev \
+            libssl-dev zlib1g-dev liblz4-dev libzstd-dev libcapstone-dev \
+            openssl libplist-utils
+
+          mkdir -p "$HOME/.local/bin" "$HOME/.local/venvs" "$HOME/.local/cache/pip" "$RUNNER_TEMP/ipsw" "$RUNNER_TEMP/radare2"
+          export PATH="$HOME/.local/bin:$PATH"
+          export PIP_CACHE_DIR="$HOME/.local/cache/pip"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+          # r2pipe reads JSON from radare2's command API directly; this avoids fragile CLI `>` redirection.
+          R2PIPE_VENV="$HOME/.local/venvs/ipa-reverse"
+          if [[ ! -x "$R2PIPE_VENV/bin/python" ]]; then
+            python3 -m venv "$R2PIPE_VENV"
+          fi
+          "$R2PIPE_VENV/bin/python" -m pip install --disable-pip-version-check --upgrade 'r2pipe==1.9.8'
+          echo "$R2PIPE_VENV/bin" >> "$GITHUB_PATH"
+          echo "PYTHON=$R2PIPE_VENV/bin/python" >> "$GITHUB_ENV"
+          echo "BUILD_JOBS=$BUILD_JOBS" >> "$GITHUB_ENV"
+
+          # LLVM supplies Mach-O-aware lipo / objdump / nm equivalents on Linux.
+          find_llvm_tool() {
+            local name="$1" found=''
+            found="$(command -v "$name" || true)"
+            if [[ -z "$found" ]]; then
+              found="$(find /usr/lib/llvm-* /usr/bin -type f -name "$name" -print 2>/dev/null | sort -V | tail -n 1)"
+            fi
+            [[ -n "$found" && -x "$found" ]] || { echo "::error::Missing LLVM tool: $name"; exit 1; }
+            printf '%s' "$found"
+          }
+          ln -sf "$(find_llvm_tool llvm-lipo)" "$HOME/.local/bin/lipo"
+          ln -sf "$(find_llvm_tool llvm-objdump)" "$HOME/.local/bin/llvm-objdump"
+          ln -sf "$(find_llvm_tool llvm-nm)" "$HOME/.local/bin/nm"
+
+          # Download/install ipsw only on a tool-cache miss.
+          if [[ ! -x "$HOME/.local/bin/ipsw" ]]; then
+            # Official Linux x86_64 CLI asset only; exclude macOS extras / daemon packages.
+            python3 - <<'PYINSTALL'
+          import json, pathlib, urllib.request
+          api = 'https://api.github.com/repos/blacktop/ipsw/releases/latest'
+          request = urllib.request.Request(api, headers={'Accept':'application/vnd.github+json','User-Agent':'ipa-reverse-workflow'})
+          with urllib.request.urlopen(request, timeout=60) as response:
+              release = json.load(response)
+          assets = [a for a in release.get('assets', [])
+                    if a.get('name','').lower().startswith('ipsw_')
+                    and 'linux_x86_64' in a.get('name','').lower()
+                    and a.get('name','').lower().endswith(('.tar.gz','.tgz'))
+                    and 'extras' not in a.get('name','').lower()
+                    and 'frida' not in a.get('name','').lower()]
+          if not assets:
+              raise SystemExit('No official Linux x86_64 ipsw release asset found.')
+          asset = assets[0]
+          dest = pathlib.Path('/tmp/ipsw-linux.tar.gz')
+          req = urllib.request.Request(asset['browser_download_url'], headers={'User-Agent':'ipa-reverse-workflow'})
+          with urllib.request.urlopen(req, timeout=180) as response, dest.open('wb') as output:
+              output.write(response.read())
+          print('Downloaded', asset['name'])
+          PYINSTALL
+            tar -xzf /tmp/ipsw-linux.tar.gz -C "$RUNNER_TEMP/ipsw"
+            ipsw_bin="$(find "$RUNNER_TEMP/ipsw" -type f -name ipsw -perm -u+x -print -quit)"
+            [[ -n "$ipsw_bin" ]] || { echo '::error::ipsw binary missing in Linux release archive'; exit 1; }
+            install -m 0755 "$ipsw_bin" "$HOME/.local/bin/ipsw"
+          fi
+
+          # Build radare2 only when the cached installation is unavailable.
+          if [[ ! -x "$HOME/.local/bin/r2" && ! -x "$HOME/.local/bin/radare2" ]] && ! command -v r2 >/dev/null 2>&1; then
+            R2_VERSION="6.2.6"
+            curl -fsSL "https://github.com/radareorg/radare2/releases/download/${R2_VERSION}/radare2-${R2_VERSION}.tar.xz" -o "$RUNNER_TEMP/radare2.tar.xz"
+            tar -xJf "$RUNNER_TEMP/radare2.tar.xz" -C "$RUNNER_TEMP/radare2"
+            r2_source="$RUNNER_TEMP/radare2/radare2-${R2_VERSION}"
+            [[ -d "$r2_source" ]] || r2_source="$(find "$RUNNER_TEMP/radare2" -mindepth 1 -maxdepth 1 -type d -print -quit)"
+            (cd "$r2_source" && MAKEFLAGS="-j${BUILD_JOBS}" ./sys/user.sh)
+          fi
+
+          # r2pipe launches the `radare2` executable name; normalize the user install when only `r2` exists.
+          if ! command -v radare2 >/dev/null 2>&1 && command -v r2 >/dev/null 2>&1; then
+            ln -sf "$(command -v r2)" "$HOME/.local/bin/radare2"
+          fi
+          command -v radare2 >/dev/null 2>&1 || { echo '::error::radare2 executable was not installed; r2pipe cannot start.'; exit 1; }
+          # Fail early if the Python bridge cannot actually launch the installed radare2 executable.
+          "$R2PIPE_VENV/bin/python" - <<'PYR2SMOKE'
+          import r2pipe
+          session = r2pipe.open('/bin/true')
+          try:
+              info = session.cmdj('ij')
+              if not isinstance(info, dict):
+                  raise SystemExit('r2pipe smoke test failed: radare2 did not return JSON object from ij.')
+          finally:
+              session.quit()
+          print('r2pipe launch and JSON command smoke test passed.')
+          PYR2SMOKE
+
+          {
+            echo '### Linux toolchain / host capacity'
+            echo "- OS: $(. /etc/os-release && echo "$PRETTY_NAME")"
+            echo "- CPU threads: $(nproc)"
+            echo "- Build parallel jobs (CPU/RAM bounded): $BUILD_JOBS"
+            echo "- RAM: $(awk '/MemTotal/ {printf "%.1f GiB", $2/1024/1024}' /proc/meminfo)"
+            echo '- Runner: standard GitHub-hosted Ubuntu; no self-hosted/Larger Runner required'
+            echo '- Billing note: standard runner minutes are free for public repositories; private GitHub Free repositories use the monthly included Actions minutes'
+            echo "- Disk: $(df -h "$GITHUB_WORKSPACE" | awk 'NR==2 {print $2 " total, " $4 " available"}')"
+            echo "- LLVM lipo: $(lipo --version 2>&1 | head -n 1)"
+            echo "- LLVM objdump: $(llvm-objdump --version 2>&1 | head -n 1)"
+            echo "- ipsw: $(ipsw version 2>&1 | head -n 1)"
+            echo "- radare2: $(r2 -v 2>&1 | head -n 1)"
+            echo "- Python: $(python3 --version)"
+            echo '- Apple ibtool / codesign trust-policy verifier / security / assetutil are not part of this Linux toolchain; ipsw / OpenSSL are used for portable Mach-O signature metadata, entitlements and CMS profile inspection; NIB hierarchy decoding is marked unavailable.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save reverse-engineering toolchain cache
+        if: steps.re-tool-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.local
+          key: ubuntu-24.04-ipa-tools-radare2-6.2.6-ipsw-r2pipe-1.9.8-v2
+
+      - name: Find root IPA and extract the main app
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK_DIR/extracted" "$WORK_DIR/analysis"
+
+          # IPA 必须放在仓库根目录。app.ipa 优先；否则只接受唯一的 .ipa。
+          if [[ -f "$GITHUB_WORKSPACE/app.ipa" ]]; then
+            ipa_file="$GITHUB_WORKSPACE/app.ipa"
+          else
+            ipa_files=()
+            while IFS= read -r ipa_path; do
+              ipa_files+=("$ipa_path")
+            done < <(find "$GITHUB_WORKSPACE" -maxdepth 1 -type f -iname '*.ipa' -print | sort)
+
+            if [[ "${#ipa_files[@]}" -eq 0 ]]; then
+              echo '::error::仓库根目录没有找到 IPA 文件。请直接把一个 .ipa 上传到仓库根目录。'
+              exit 1
+            elif [[ "${#ipa_files[@]}" -gt 1 ]]; then
+              echo '::error::根目录发现多个 IPA。请只保留一个，或将目标文件命名为 app.ipa。文件名已隐藏。'
+              exit 1
+            fi
+            ipa_file="${ipa_files[0]}"
+          fi
+
+          if [[ "${REDACT_APP_IDENTITY:-true}" == 'true' ]]; then
+            echo "::add-mask::$(basename "$ipa_file")"
+          else
+            echo "Selected IPA: $(basename "$ipa_file")"
+          fi
+
+          # ZIP 安全解压：拒绝绝对路径和 .. 路径穿越。
+          "$PYTHON" - "$ipa_file" "$WORK_DIR/extracted" <<'PY'
+          import pathlib, sys, zipfile
+          archive = pathlib.Path(sys.argv[1])
+          root = pathlib.Path(sys.argv[2]).resolve()
+          root.mkdir(parents=True, exist_ok=True)
+          with zipfile.ZipFile(archive) as zf:
+              for item in zf.infolist():
+                  rel = pathlib.PurePosixPath(item.filename)
+                  if rel.is_absolute() or '..' in rel.parts:
+                      print('Skipped an unsafe IPA archive entry (identity hidden).')
+                      continue
+                  target = (root / pathlib.Path(*rel.parts)).resolve()
+                  if target != root and root not in target.parents:
+                      print('Skipped an out-of-root IPA archive entry (identity hidden).')
+                      continue
+                  if item.is_dir():
+                      target.mkdir(parents=True, exist_ok=True)
+                      continue
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  with zf.open(item) as src, target.open('wb') as dst:
+                      while chunk := src.read(1024 * 1024):
+                          dst.write(chunk)
+          PY
+
+          payload="$WORK_DIR/extracted/Payload"
+          [[ -d "$payload" ]] || { echo '::error::IPA 中没有 Payload 目录。'; exit 1; }
+
+          app_candidates=()
+          while IFS= read -r app_path; do
+            app_candidates+=("$app_path")
+          done < <(find "$payload" -maxdepth 1 -type d -name '*.app' -print | sort)
+
+          if [[ "${#app_candidates[@]}" -ne 1 ]]; then
+            echo '::error::Payload 顶层必须恰好有一个 .app；无法唯一确定目标 App。'
+            exit 1
+          fi
+
+          app_dir="${app_candidates[0]}"
+          info_plist="$app_dir/Info.plist"
+          executable="$("$PYTHON" -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1], "rb")).get("CFBundleExecutable", ""))' "$info_plist" 2>/dev/null || true)"
+          [[ -n "$executable" && -f "$app_dir/$executable" ]] || {
+            echo '::error::无法通过 Info.plist 的 CFBundleExecutable 找到主程序。'
+            exit 1
+          }
+          main_binary="$app_dir/$executable"
+          file "$main_binary" | grep -q 'Mach-O' || {
+            echo '::error::CFBundleExecutable 不是可识别的 Mach-O 文件。'
+            exit 1
+          }
+
+          # Mask all app identity values before later steps; GitHub redacts masked strings in logs.
+          if [[ "${REDACT_APP_IDENTITY:-true}" == 'true' ]]; then
+            echo "::add-mask::$app_dir"
+            echo "::add-mask::$main_binary"
+            echo "::add-mask::$(basename "$app_dir")"
+            echo "::add-mask::$executable"
+            while IFS= read -r identity_value; do
+              [[ -n "$identity_value" ]] && echo "::add-mask::$identity_value"
+            done < <("$PYTHON" - "$app_dir" <<'PYMASK'
+          import pathlib, plistlib, sys
+          root = pathlib.Path(sys.argv[1])
+          keys = ('CFBundleIdentifier', 'CFBundleDisplayName', 'CFBundleName', 'CFBundleExecutable')
+          values = set()
+          for path in root.rglob('Info.plist'):
+              try:
+                  data = plistlib.loads(path.read_bytes())
+              except Exception:
+                  continue
+              for key in keys:
+                  value = data.get(key)
+                  if isinstance(value, str) and len(value.strip()) >= 3 and '\n' not in value:
+                      values.add(value.strip())
+          for value in sorted(values, key=len, reverse=True):
+              print(value)
+          PYMASK
+            )
+            echo '### IPA target identified'
+            echo '- App identity: hidden in Actions logs and job summary.'
+            echo '- Static analysis and report generation enabled.'
+          else
+            {
+              echo '### IPA identified'
+              echo "- IPA: $(basename "$ipa_file")"
+              echo "- App: $(basename "$app_dir")"
+              echo "- Executable: $executable"
+              echo "- Binary: $(file -b "$main_binary")"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          {
+            echo "APP_DIR=$app_dir"
+            echo "MAIN_BINARY=$main_binary"
+            echo "ANALYSIS_DIR=$WORK_DIR/analysis"
+          } >> "$GITHUB_ENV"
+
+      - name: Extract UI-related bundle metadata and localized text
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$ANALYSIS_DIR/metadata" "$ANALYSIS_DIR/ui_analysis/localized_text"
+
+          "$PYTHON" - "$APP_DIR" "$ANALYSIS_DIR/metadata" "$ANALYSIS_DIR/ui_analysis" <<'PY'
+          import json, pathlib, plistlib, re, sys
+          app = pathlib.Path(sys.argv[1])
+          meta_out = pathlib.Path(sys.argv[2])
+          ui_out = pathlib.Path(sys.argv[3])
+          meta_out.mkdir(parents=True, exist_ok=True)
+          localized_out = ui_out / 'localized_text'
+          localized_out.mkdir(parents=True, exist_ok=True)
+
+          def load_plist(path):
+              try:
+                  with path.open('rb') as f:
+                      return plistlib.load(f)
+              except Exception:
+                  return {}
+
+          bundle_rows = []
+          for info in sorted(app.rglob('Info.plist')):
+              data = load_plist(info)
+              if not data:
+                  continue
+              rel = str(info.parent.relative_to(app))
+              ui_keys = (
+                  'UIMainStoryboardFile', 'NSMainNibFile', 'UILaunchStoryboardName',
+                  'UIApplicationSceneManifest', 'UIUserInterfaceStyle',
+                  'UISupportedInterfaceOrientations', 'UISupportedInterfaceOrientations~ipad',
+                  'UIRequiresFullScreen', 'UIUserInterfaceIdiom', 'UIDeviceFamily',
+              )
+              permission_keys = {
+                  k: v for k, v in data.items()
+                  if 'UsageDescription' in k or k.endswith('Tracking')
+              }
+              bundle_rows.append({
+                  'path': rel,
+                  'bundle_id': data.get('CFBundleIdentifier'),
+                  'bundle_name': data.get('CFBundleDisplayName') or data.get('CFBundleName'),
+                  'executable': data.get('CFBundleExecutable'),
+                  'version': data.get('CFBundleShortVersionString'),
+                  'build': data.get('CFBundleVersion'),
+                  'minimum_os': data.get('MinimumOSVersion'),
+                  'ui_entry_configuration': {k: data[k] for k in ui_keys if k in data},
+                  'permission_usage_descriptions': permission_keys,
+              })
+
+          main_info = load_plist(app / 'Info.plist')
+          result = {
+              'main_app': app.name,
+              'bundle_count': len(bundle_rows),
+              'bundles': bundle_rows,
+              'main_ui_entry_configuration': {
+                  k: main_info[k] for k in (
+                      'UIMainStoryboardFile', 'NSMainNibFile', 'UILaunchStoryboardName',
+                      'UIApplicationSceneManifest', 'UIUserInterfaceStyle',
+                      'UISupportedInterfaceOrientations', 'UISupportedInterfaceOrientations~ipad',
+                  ) if k in main_info
+              },
+          }
+          (meta_out / 'bundle_metadata.json').write_text(
+              json.dumps(result, ensure_ascii=False, indent=2, default=str), encoding='utf-8')
+
+          # strings / stringsdict：兼容二进制 plist 和文本 OpenStep plist 格式。
+          import subprocess
+          localized = []
+          for src in sorted(app.rglob('*')):
+              if not src.is_file() or src.suffix.lower() not in {'.strings', '.stringsdict'}:
+                  continue
+              rel = src.relative_to(app)
+              safe = str(rel).replace('/', '__')
+              target = localized_out / (safe + '.json')
+              raw_bytes = src.read_bytes()
+              parsed = None
+              try:
+                  parsed = plistlib.loads(raw_bytes)
+              except Exception:
+                  # Fallback for legacy OpenStep .strings files (key = value;).
+                  text = raw_bytes.decode('utf-8', 'replace')
+                  pairs = re.findall(r'"((?:\\.|[^"\\])*)"\s*=\s*"((?:\\.|[^"\\])*)"\s*;', text)
+                  if pairs:
+                      def unescape(value):
+                          escapes = {'n': '\n', 'r': '\r', 't': '\t', 'b': '\b', 'f': '\f', '"': '"', "'": "'", '\\': '\\'}
+                          def replace_escape(match):
+                              code = match.group(1)
+                              if code.startswith('U') and len(code) == 5:
+                                  try: return chr(int(code[1:], 16))
+                                  except ValueError: return code
+                              if code.isdigit():
+                                  try: return chr(int(code, 8))
+                                  except ValueError: return code
+                              return escapes.get(code, code)
+                          return re.sub(r'\\(U[0-9A-Fa-f]{4}|[0-7]{1,3}|.)', replace_escape, value)
+                      parsed = {unescape(k): unescape(v) for k, v in pairs}
+              if parsed is not None:
+                  target.write_text(json.dumps(parsed, ensure_ascii=False, indent=2, default=str), encoding='utf-8')
+                  localized.append({'path': str(rel), 'json': str(target.relative_to(ui_out)), 'entries': len(parsed) if isinstance(parsed, dict) else None})
+              else:
+                  localized.append({'path': str(rel), 'json': None, 'entries': None, 'note': 'plistlib/OpenStep parser could not parse this file'})
+
+          (ui_out / 'localized_text_index.json').write_text(
+              json.dumps(localized, ensure_ascii=False, indent=2), encoding='utf-8')
+
+          md = ['# Bundle / UI Entry Metadata', '', f'- Main app: `{app.name}`', f'- Bundle count: {len(bundle_rows)}', '']
+          for b in bundle_rows:
+              md += [f"## {b['path']}", f"- Bundle ID: `{b.get('bundle_id')}`",
+                     f"- Executable: `{b.get('executable')}`",
+                     f"- Version / Build: `{b.get('version')}` / `{b.get('build')}`",
+                     f"- Minimum OS: `{b.get('minimum_os')}`",
+                     f"- UI entry configuration: `{json.dumps(b.get('ui_entry_configuration', {}), ensure_ascii=False)}`"]
+              for k, v in b.get('permission_usage_descriptions', {}).items():
+                  md.append(f'- Permission prompt `{k}`: {v}')
+              md.append('')
+          (meta_out / 'bundle_metadata.md').write_text('\n'.join(md), encoding='utf-8')
+          PY
+
+      - name: Comprehensive bundle, resources, privacy and signing audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$ANALYSIS_DIR/bundle_audit" "$ANALYSIS_DIR/signing" "$ANALYSIS_DIR/resources" "$ANALYSIS_DIR/dependencies"
+          "$PYTHON" - "$APP_DIR" "$ANALYSIS_DIR" <<'PY'
+          import collections, csv, hashlib, json, os, pathlib, plistlib, re, shutil, subprocess, sys
+
+          app, root = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+          audit = root / 'bundle_audit'
+          signing = root / 'signing'
+          resources = root / 'resources'
+          dependencies = root / 'dependencies'
+          for directory in (audit, signing, resources, dependencies): directory.mkdir(parents=True, exist_ok=True)
+
+          def run(args, timeout=45):
+              try:
+                  p = subprocess.run(args, capture_output=True, timeout=timeout)
+                  return p.returncode, p.stdout or b'', p.stderr or b''
+              except Exception as exc:
+                  return 1, b'', str(exc).encode('utf-8', 'replace')
+
+          def load_plist(path):
+              try:
+                  with path.open('rb') as f: return plistlib.load(f)
+              except Exception:
+                  return {}
+
+          def write_json(path, value):
+              path.parent.mkdir(parents=True, exist_ok=True)
+              path.write_text(json.dumps(value, ensure_ascii=False, indent=2, default=str), encoding='utf-8')
+
+          def safe_name(value):
+              return re.sub(r'[^A-Za-z0-9._-]+', '_', str(value))[:180]
+
+          # 1) Exhaustive non-image file inventory. Icon / image assets are intentionally excluded.
+          image_asset_suffixes = {'.png', '.jpg', '.jpeg', '.webp', '.heic', '.gif', '.svg', '.car', '.icns', '.ico', '.tif', '.tiff', '.bmp', '.avif', '.apng', '.jxl', '.jp2'}
+          file_rows, extension_counts, extension_bytes = [], collections.Counter(), collections.Counter()
+          bundle_rows, plist_rows, resource_rows = [], [], []
+          for path in sorted(app.rglob('*')):
+              if not path.is_file():
+                  continue
+              rel = str(path.relative_to(app))
+              suffix = path.suffix.lower() or '[no extension]'
+              # 不收录图标、图片及 Assets.car（其中可能封装图标/图片）。
+              if suffix in image_asset_suffixes or any(
+                  parent.suffix.lower() in {'.xcassets', '.appiconset', '.imageset'}
+                  for parent in path.parents
+              ):
+                  continue
+              size = path.stat().st_size
+              extension_counts[suffix] += 1
+              extension_bytes[suffix] += size
+              digest = hashlib.sha256()
+              try:
+                  with path.open('rb') as stream:
+                      for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                          digest.update(chunk)
+                  sha = digest.hexdigest()
+              except OSError:
+                  sha = ''
+              file_rows.append({'path':rel, 'extension':suffix, 'size_bytes':size, 'sha256':sha})
+              if suffix in {'.pdf','.ttf','.otf','.woff','.woff2','.mp3','.m4a','.wav','.aac','.mp4','.mov','.metallib','.momd','.mlmodelc','.sqlite','.db','.json','.plist','.strings','.stringsdict','.storyboardc','.nib'}:
+                  resource_rows.append({'path':rel, 'kind':suffix, 'size_bytes':size, 'sha256':sha})
+              if path.name == 'Info.plist':
+                  data = load_plist(path)
+                  if data:
+                      bundle_rows.append({
+                          'path':str(path.parent.relative_to(app)),
+                          'bundle_id':data.get('CFBundleIdentifier'),
+                          'name':data.get('CFBundleDisplayName') or data.get('CFBundleName'),
+                          'executable':data.get('CFBundleExecutable'),
+                          'package_type':data.get('CFBundlePackageType'),
+                          'version':data.get('CFBundleShortVersionString'),
+                          'build':data.get('CFBundleVersion'),
+                          'minimum_os':data.get('MinimumOSVersion'),
+                          'platform':data.get('DTPlatformName'),
+                          'sdk':data.get('DTSDKName'),
+                          'url_types':data.get('CFBundleURLTypes',[]),
+                          'query_schemes':data.get('LSApplicationQueriesSchemes',[]),
+                          'background_modes':data.get('UIBackgroundModes',[]),
+                          'ats':data.get('NSAppTransportSecurity',{}),
+                          'document_types':data.get('CFBundleDocumentTypes',[]),
+                          'exported_type_count':len(data.get('UTExportedTypeDeclarations',[]) or []),
+                          'imported_type_count':len(data.get('UTImportedTypeDeclarations',[]) or []),
+                          'usage_description_keys':sorted(k for k in data if 'UsageDescription' in k),
+                          'privacy_manifest_present':(path.parent/'PrivacyInfo.xcprivacy').is_file()
+                      })
+                      plist_rows.append({'path':rel,'parse_status':'parsed','top_level_keys':len(data)})
+              elif suffix in {'.plist','.xcprivacy'}:
+                  data = load_plist(path)
+                  plist_rows.append({'path':rel,'parse_status':'parsed' if data else 'unparsed_or_non_plist','top_level_keys':len(data) if isinstance(data,dict) else 0})
+
+          def write_csv(path, rows, fields):
+              with path.open('w', encoding='utf-8-sig', newline='') as f:
+                  w = csv.DictWriter(f, fieldnames=fields, extrasaction='ignore')
+                  w.writeheader(); w.writerows(rows)
+
+          write_csv(audit/'file_inventory.csv', file_rows, ['path','extension','size_bytes','sha256'])
+          write_csv(resources/'resource_inventory.csv', resource_rows, ['path','kind','size_bytes','sha256'])
+          write_csv(audit/'plist_inventory.csv', plist_rows, ['path','parse_status','top_level_keys'])
+          write_json(audit/'bundle_inventory.json', bundle_rows)
+          write_json(resources/'resource_type_summary.json', [
+              {'extension':ext,'file_count':extension_counts[ext],'total_bytes':extension_bytes[ext]}
+              for ext in sorted(extension_counts)
+          ])
+
+          # 2) Privacy manifests: retain declared API categories and accessed-API reasons.
+          privacy = []
+          for path in sorted(app.rglob('PrivacyInfo.xcprivacy')):
+              data = load_plist(path)
+              privacy.append({
+                  'path':str(path.relative_to(app)),
+                  'accessed_api_types':data.get('NSPrivacyAccessedAPITypes',[]) if isinstance(data,dict) else [],
+                  'collected_data_types':data.get('NSPrivacyCollectedDataTypes',[]) if isinstance(data,dict) else [],
+                  'tracking':data.get('NSPrivacyTracking') if isinstance(data,dict) else None,
+                  'tracking_domains':data.get('NSPrivacyTrackingDomains',[]) if isinstance(data,dict) else []
+              })
+          write_json(audit/'privacy_manifest_summary.json', privacy)
+
+          # 3) Portable signature metadata / entitlements audit (Linux cannot perform Apple's trust-policy codesign verification).
+          signature_rows, entitlement_rows, profile_rows = [], [], []
+          bundle_dirs = [app] + [p for p in app.rglob('*') if p.is_dir() and p.suffix.lower() in {'.app','.appex','.framework','.xpc'}]
+          seen = set()
+          for bundle in bundle_dirs:
+              rel = str(bundle.relative_to(app)) if bundle != app else '.'
+              if rel in seen: continue
+              seen.add(rel)
+              info = load_plist(bundle / 'Info.plist')
+              executable_name = info.get('CFBundleExecutable') if isinstance(info, dict) else None
+              executable = bundle / executable_name if executable_name else None
+              if not executable or not executable.is_file():
+                  signature_rows.append({'bundle':rel,'binary':None,'signature_metadata_status':'no_bundle_executable_found',
+                                         'apple_trust_verification':'not_available_on_linux'})
+                  continue
+              src_rc, src_out, src_err = run(['ipsw','macho','info',str(executable),'--sig'], timeout=120)
+              signature_text = (src_out + src_err).decode('utf-8','replace')
+              fields = {}
+              for line in signature_text.splitlines():
+                  m = re.match(r'\s*([^:=]+?)\s*[:=]\s*(.+?)\s*$', line)
+                  if m and m.group(1).strip().lower() in {'identifier','cdhash','team identifier','flags','code limit','version','hashes','platform'}:
+                      fields[m.group(1).strip()] = m.group(2).strip()
+              signature_rows.append({'bundle':rel,'binary':str(executable.relative_to(app)),
+                                     'signature_metadata_status':'extracted' if src_rc == 0 else 'unavailable_or_unsigned',
+                                     'signature_metadata':fields,'raw_signature_excerpt':signature_text[:6000],
+                                     'apple_trust_verification':'not_performed_linux_has_no_apple_codesign_policy_engine',
+                                     'ipsw_exit_code':src_rc})
+              erc, eout, eerr = run(['ipsw','macho','info',str(executable),'--ent'], timeout=120)
+              raw = eout + eerr
+              parsed = {}
+              starts = [i for i in (raw.find(b'<?xml'), raw.find(b'bplist00')) if i >= 0]
+              if starts:
+                  try: parsed = plistlib.loads(raw[min(starts):])
+                  except Exception: parsed = {}
+              if isinstance(parsed, dict) and parsed:
+                  entitlement_rows.append({'bundle':rel,'binary':str(executable.relative_to(app)),'entitlements':parsed,
+                                           'decode_exit_code':erc})
+
+          for profile in sorted(app.rglob('embedded.mobileprovision')):
+              # CMS signature is parsed/checked cryptographically; -noverify deliberately skips Apple CA trust validation.
+              rc, out, err = run(['openssl','cms','-verify','-inform','DER','-in',str(profile),'-noverify'], timeout=60)
+              data = {}
+              if rc == 0:
+                  try: data=plistlib.loads(out)
+                  except Exception: data={}
+              ent = data.get('Entitlements',{}) if isinstance(data,dict) else {}
+              profile_rows.append({
+                  'path':str(profile.relative_to(app)), 'decode_exit_code':rc,
+                  'name':data.get('Name') if data else None,
+                  'uuid':data.get('UUID') if data else None,
+                  'team_identifier':data.get('TeamIdentifier',[]) if data else [],
+                  'application_identifier_prefix':data.get('ApplicationIdentifierPrefix',[]) if data else [],
+                  'creation_date':data.get('CreationDate') if data else None,
+                  'expiration_date':data.get('ExpirationDate') if data else None,
+                  'provisioned_device_count':len(data.get('ProvisionedDevices',[]) or []) if data else 0,
+                  'get_task_allow':ent.get('get-task-allow') if ent else None,
+                  'aps_environment':ent.get('aps-environment') if ent else None,
+                  'entitlement_keys':sorted(ent.keys()) if ent else [],
+                  'cms_signature_check':'verified_without_certificate_chain_validation' if rc == 0 else 'failed_or_unreadable'
+              })
+          write_json(signing/'code_signature_audit.json', signature_rows)
+          write_json(signing/'entitlements.json', entitlement_rows)
+          write_json(signing/'provisioning_profile_summary.json', profile_rows)
+
+          # 4) Dynamic library dependencies and loader paths for every Mach-O in the app bundle.
+          dependency_rows, loader_rows = [], []
+          for path in sorted(p for p in app.rglob('*') if p.is_file()):
+              rc, out, err = run(['file','-b',str(path)], timeout=10)
+              if b'Mach-O' not in out:
+                  continue
+              rel = str(path.relative_to(app))
+              arc_rc, arc_out, _ = run(['lipo','-archs',str(path)], timeout=15)
+              archs = arc_out.decode('utf-8','replace').strip().split() if arc_rc == 0 else []
+              lrc, lout, lerr = run(['llvm-objdump','--macho','--dylibs-used',str(path)], timeout=30)
+              lines = lout.decode('utf-8','replace').splitlines()[1:]
+              for line in lines:
+                  value=line.strip()
+                  if value:
+                      dependency_rows.append({'binary':rel,'architectures':' '.join(archs),'dependency':value})
+              crc, cout, cerr = run(['llvm-objdump','--macho','--private-headers',str(path)], timeout=45)
+              text=cout.decode('utf-8','replace')
+              current_command=''
+              for line in text.splitlines():
+                  m=re.match(r'\s*cmd\s+(LC_[A-Z0-9_]+)',line)
+                  if m: current_command=m.group(1)
+                  if current_command in {'LC_RPATH','LC_LOAD_DYLIB','LC_LOAD_WEAK_DYLIB','LC_REEXPORT_DYLIB','LC_LOAD_UPWARD_DYLIB','LC_LOAD_DYLINKER','LC_BUILD_VERSION','LC_VERSION_MIN_IPHONEOS','LC_ENCRYPTION_INFO','LC_ENCRYPTION_INFO_64','LC_DYLD_CHAINED_FIXUPS','LC_CODE_SIGNATURE'}:
+                      if re.match(r'\s*(cmd|cmdsize|name|path|platform|minos|sdk|cryptoff|cryptsize|cryptid|dataoff|datasize)\b',line):
+                          loader_rows.append({'binary':rel,'command':current_command,'detail':line.strip()})
+          write_csv(dependencies/'linked_libraries.csv', dependency_rows, ['binary','architectures','dependency'])
+          write_csv(dependencies/'loader_metadata.csv', loader_rows, ['binary','command','detail'])
+
+          # 5) Image/icon resources and Assets.car are intentionally not inspected or exported.
+
+          summary = {
+              'files_inventoried':len(file_rows), 'bundles_found':len(bundle_rows),
+              'resource_files':len(resource_rows), 'privacy_manifests':len(privacy),
+              'signed_bundle_containers_checked':len(signature_rows),
+              'entitlement_sets_decoded':len(entitlement_rows),
+              'provisioning_profiles_decoded':sum(1 for x in profile_rows if x['decode_exit_code']==0),
+              'dynamic_library_edges':len(dependency_rows), 'loader_metadata_rows':len(loader_rows),
+              'image_and_icon_assets_excluded':True
+          }
+          write_json(audit/'audit_summary.json',summary)
+          print(json.dumps(summary,ensure_ascii=False))
+          PY
+
+      - name: Inventory compiled Storyboards, NIBs and UI definition files
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$ANALYSIS_DIR/ui_analysis/interface_builder"
+
+          "$PYTHON" - "$APP_DIR" "$ANALYSIS_DIR/ui_analysis" <<'PY'
+          import csv, pathlib, sys
+          app = pathlib.Path(sys.argv[1])
+          out = pathlib.Path(sys.argv[2])
+          valid_suffixes = {'.nib', '.storyboard', '.xib', '.strings', '.stringsdict'}
+          rows = []
+          for p in sorted(app.rglob('*')):
+              if p.is_file() and p.suffix.lower() in valid_suffixes:
+                  rows.append({'path': str(p.relative_to(app)), 'kind': p.suffix.lower(), 'size': p.stat().st_size})
+              elif p.is_dir() and p.suffix.lower() == '.storyboardc':
+                  rows.append({'path': str(p.relative_to(app)), 'kind': '.storyboardc directory', 'size': ''})
+          with (out / 'ui_files_manifest.csv').open('w', newline='', encoding='utf-8-sig') as f:
+              writer = csv.DictWriter(f, fieldnames=['path', 'kind', 'size'])
+              writer.writeheader()
+              writer.writerows(rows)
+          print(f'UI definition files/directories found: {len(rows)}')
+          PY
+
+          # ibtool is an Apple-only utility. Preserve exact NIB paths/sizes and mark hierarchy decoding unavailable on Linux.
+          nib_index=0
+          while IFS= read -r -d '' nib; do
+            nib_index=$((nib_index + 1))
+            relative="${nib#"$APP_DIR"/}"
+            safe_name="$(printf '%s' "$relative" | sed 's#[^A-Za-z0-9._-]#_#g')"
+            {
+              echo "NIB: $relative"
+              echo "Size: $(stat -c '%s' "$nib") bytes"
+              echo 'Object hierarchy decoding: unavailable on Linux (Apple ibtool is not distributed for Linux).'
+              echo 'The binary remains available in the original extracted IPA for later Apple-tool inspection.'
+            } > "$ANALYSIS_DIR/ui_analysis/interface_builder/${nib_index}_${safe_name}.txt"
+          done < <(find "$APP_DIR" -type f -name '*.nib' -print0)
+
+          # 将 Info.plist 中声明的主 Storyboard / Scene 配置单独列出，便于定位启动入口。
+          "$PYTHON" - "$ANALYSIS_DIR/metadata/bundle_metadata.json" "$ANALYSIS_DIR/ui_analysis/ui_entry_points.md" <<'PY'
+          import json, pathlib, sys
+          data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))
+          lines = ['# UI Entry Points', '']
+          for bundle in data.get('bundles', []):
+              cfg = bundle.get('ui_entry_configuration', {})
+              lines += [f"## {bundle.get('path')}"]
+              if cfg:
+                  for key, value in cfg.items():
+                      lines.append(f'- `{key}`: `{json.dumps(value, ensure_ascii=False)}`')
+              else:
+                  lines.append('- No explicit storyboard / nib / scene entry key found in this Info.plist.')
+              lines.append('')
+          pathlib.Path(sys.argv[2]).write_text('\n'.join(lines), encoding='utf-8')
+          PY
+
+      - name: Analyze Mach-O classes, methods, Swift types and functions
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$ANALYSIS_DIR/macho" "$ANALYSIS_DIR/objc" "$ANALYSIS_DIR/swift"
+          binary_count=0
+
+          # 只读文件头识别 Mach-O，避免对 Bundle 中每个资源启动一次 `file` 子进程。
+          # 同时识别 thin 32/64-bit 与 FAT/FAT64 两种字节序。
+          macho_file_list="$WORK_DIR/macho_files.nul"
+          "$PYTHON" - "$APP_DIR" "$macho_file_list" <<'PYMAGIC'
+          import os, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          out = pathlib.Path(sys.argv[2])
+          magics = {
+              bytes.fromhex(x) for x in (
+                  'feedface', 'cefaedfe', 'feedfacf', 'cffaedfe',
+                  'cafebabe', 'bebafeca', 'cafebabf', 'bfbafeca'
+              )
+          }
+          found = 0
+          with out.open('wb') as stream:
+              for current, dirs, files in os.walk(root):
+                  dirs.sort()
+                  for name in sorted(files):
+                      path = pathlib.Path(current) / name
+                      try:
+                          with path.open('rb') as source:
+                              magic = source.read(4)
+                      except (OSError, PermissionError):
+                          continue
+                      if magic in magics:
+                          stream.write(os.fsencode(str(path)) + b'\0')
+                          found += 1
+          print(f'[macho-scan] Mach-O candidates found by magic: {found}')
+          PYMAGIC
+
+          # Use r2pipe instead of radare2 console redirection. cmdj() returns a parsed Python object,
+          # so JSON files are written by Python and cannot silently become empty due to CLI redirection.
+          r2_helper="$RUNNER_TEMP/r2_index_macho.py"
+          cat > "$r2_helper" <<'PYR2'
+          import json, os, pathlib, struct, sys, time, traceback
+          import r2pipe
+
+          binary = pathlib.Path(sys.argv[1])
+          out = pathlib.Path(sys.argv[2])
+          arch = sys.argv[3]
+          is_main_binary = len(sys.argv) > 4 and sys.argv[4].lower() == 'true'
+          out.mkdir(parents=True, exist_ok=True)
+
+          def write_json(name, value):
+              (out / name).write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
+
+          def write_text(name, value):
+              (out / name).write_text(str(value or ''), encoding='utf-8', errors='replace')
+
+          def encryption_info(path):
+              # Parse LC_ENCRYPTION_INFO / LC_ENCRYPTION_INFO_64 in a thin Mach-O slice.
+              try:
+                  with path.open('rb') as stream:
+                      header = stream.read(32)
+                      if len(header) < 28:
+                          return {'encrypted': False, 'cryptid': None, 'reason': 'short_header'}
+                      magic = header[:4]
+                      formats = {
+                          b'\xcf\xfa\xed\xfe': ('<', 32),
+                          b'\xfe\xed\xfa\xcf': ('>', 32),
+                          b'\xce\xfa\xed\xfe': ('<', 28),
+                          b'\xfe\xed\xfa\xce': ('>', 28),
+                      }
+                      if magic not in formats:
+                          return {'encrypted': False, 'cryptid': None, 'reason': 'not_thin_macho_magic'}
+                      endian, header_size = formats[magic]
+                      header_fields = struct.unpack(endian + 'IiiIIII', header[:28])
+                      ncmds, sizeofcmds = header_fields[4], header_fields[5]
+                      if ncmds > 100000 or sizeofcmds > 64 * 1024 * 1024:
+                          return {'encrypted': False, 'cryptid': None, 'reason': 'invalid_load_command_sizes'}
+                      stream.seek(header_size)
+                      commands = stream.read(sizeofcmds)
+                  cursor = 0
+                  for _ in range(ncmds):
+                      if cursor + 8 > len(commands):
+                          break
+                      cmd, cmdsize = struct.unpack_from(endian + 'II', commands, cursor)
+                      if cmdsize < 8 or cursor + cmdsize > len(commands):
+                          break
+                      if cmd in (0x21, 0x2C) and cmdsize >= 20:
+                          cryptid = struct.unpack_from(endian + 'I', commands, cursor + 16)[0]
+                          return {'encrypted': cryptid != 0, 'cryptid': cryptid, 'reason': 'LC_ENCRYPTION_INFO'}
+                      cursor += cmdsize
+                  return {'encrypted': False, 'cryptid': 0, 'reason': 'no_encryption_load_command_or_cryptid_zero'}
+              except Exception as exc:
+                  return {'encrypted': False, 'cryptid': None, 'reason': f'encryption_probe_error: {type(exc).__name__}: {exc}'}
+
+          status = {
+              'arch': arch, 'binary': str(binary), 'is_main_binary': is_main_binary, 'status': 'starting', 'encrypted': False,
+              'cryptid': None, 'function_count': 0, 'analysis_pass': None, 'elapsed_seconds': 0,
+              'error': None,
+          }
+          started = time.monotonic()
+          encryption = encryption_info(binary)
+          status.update(encryption)
+          if encryption.get('encrypted'):
+              status['status'] = 'encrypted_skipped'
+              status['error'] = 'Mach-O cryptid is non-zero; encrypted code cannot be meaningfully disassembled before authorized decryption.'
+              write_json(f'functions_{arch}.json', [])
+              write_json(f'strings_{arch}.json', [])
+              write_text(f'r2_info_{arch}.txt', 'Encrypted Mach-O slice; function analysis skipped.')
+              write_text(f'r2_afl_{arch}.txt', '')
+              write_text(f'r2_xrefs_{arch}.txt', '')
+              write_text(f'radare2_{arch}.txt', 'Encrypted Mach-O slice; function analysis skipped.')
+              status['elapsed_seconds'] = round(time.monotonic() - started, 3)
+              write_json(f'function_status_{arch}.json', status)
+              print(f'[r2-index] arch={arch} status=encrypted_skipped cryptid={encryption.get("cryptid")}')
+              raise SystemExit(0)
+
+          r2 = None
+          try:
+              r2 = r2pipe.open(str(binary))
+              r2.cmd('e scr.color=false')
+              # First pass: radare2's full automatic analysis. Preserve command text for diagnosis.
+              aaa_output = r2.cmd('aaa')
+              functions = r2.cmdj('aflj')
+              if not isinstance(functions, list):
+                  functions = []
+              analysis_pass = 'aaa'
+
+              # Fallback only when aaa found no functions; do not silently treat an empty index as success.
+              aaaa_output = ''
+              if not functions:
+                  aaaa_output = r2.cmd('aaaa')
+                  fallback = r2.cmdj('aflj')
+                  if isinstance(fallback, list):
+                      functions = fallback
+                  analysis_pass = 'aaa_then_aaaa'
+
+              strings = r2.cmdj('izzj')
+              if not isinstance(strings, list):
+                  strings = []
+              info = r2.cmd('iI')
+              afl_text = r2.cmd('afl')
+              xrefs_text = r2.cmd('axt')
+
+              write_json(f'functions_{arch}.json', functions)
+              write_json(f'strings_{arch}.json', strings)
+              write_text(f'r2_info_{arch}.txt', info)
+              write_text(f'r2_afl_{arch}.txt', afl_text)
+              write_text(f'r2_xrefs_{arch}.txt', xrefs_text)
+              write_text(f'r2_analysis_commands_{arch}.txt', '\n'.join(x for x in (aaa_output, aaaa_output) if x))
+              write_text(f'radare2_{arch}.txt', '\n'.join(x for x in (info, afl_text, xrefs_text) if x))
+
+              status['function_count'] = len(functions)
+              status['analysis_pass'] = analysis_pass
+              status['status'] = 'indexed' if functions else 'no_functions_found'
+              if not functions:
+                  status['error'] = 'Both aaa and aaaa returned an empty aflj list; inspect radare2 diagnostics and binary encryption metadata.'
+          except Exception as exc:
+              status['status'] = 'radare2_error'
+              status['error'] = f'{type(exc).__name__}: {exc}'
+              write_json(f'functions_{arch}.json', [])
+              write_json(f'strings_{arch}.json', [])
+              write_text(f'radare2_{arch}.txt', '')
+              write_text(f'r2_error_{arch}.txt', traceback.format_exc())
+              raise
+          finally:
+              if r2 is not None:
+                  try:
+                      r2.quit()
+                  except Exception:
+                      pass
+              status['elapsed_seconds'] = round(time.monotonic() - started, 3)
+              write_json(f'function_status_{arch}.json', status)
+          print(f'[r2-index] arch={arch} status={status["status"]} functions={status["function_count"]} pass={status["analysis_pass"]}')
+          PYR2
+
+          while IFS= read -r -d '' binary; do
+            description="$(file -b "$binary" 2>/dev/null || true)"
+            [[ "$description" == *Mach-O* ]] || continue
+            binary_count=$((binary_count + 1))
+            relative="${binary#"$APP_DIR"/}"
+            safe_name="$(printf '%s' "$relative" | sed 's#[^A-Za-z0-9._-]#_#g')"
+            out="$ANALYSIS_DIR/macho/$safe_name"
+            objc_dir="$ANALYSIS_DIR/objc/${safe_name}"
+            swift_dir="$ANALYSIS_DIR/swift/${safe_name}"
+            mkdir -p "$out" "$objc_dir/headers" "$swift_dir/headers"
+
+            {
+              echo "Path: $relative"
+              echo "File: $description"
+              echo "Size: $(du -h "$binary" | awk '{print $1}')"
+              echo "SHA256: $(sha256sum "$binary" | awk '{print $1}')"
+              echo "Architectures: $(lipo -archs "$binary" 2>/dev/null || echo unknown)"
+              echo
+              rabin2 -I "$binary" 2>&1 || true
+            } > "$out/binary_info.txt"
+
+            rabin2 -E "$binary" > "$out/exports.txt" 2>&1 || true
+            rabin2 -i "$binary" > "$out/imports.txt" 2>&1 || true
+            rabin2 -s "$binary" > "$out/symbols.txt" 2>&1 || true
+
+            # lipo -archs 对 thin/fat Mach-O 都可返回架构列表；不要在失败时猜测 arm64。
+            archs="$(lipo -archs "$binary" 2>/dev/null || true)"
+            if [[ -z "$archs" ]]; then
+              echo '::warning::A Mach-O candidate had no supported architecture; see the artifact diagnostics (identity hidden).'
+              continue
+            fi
+            read -r -a arch_array <<< "$archs"
+            for arch in "${arch_array[@]}"; do
+              safe_arch="$(printf '%s' "$arch" | tr -cd 'A-Za-z0-9_-')"
+              # radare2 必须读取当前架构的 thin Mach-O。单架构文件本身已经是 thin，使用符号链接避免占用第二份磁盘空间；
+              # 只有包含多个架构的 fat binary 才使用 lipo -thin 生成切片。
+              thin_dir="$WORK_DIR/thin_macho/$safe_name"
+              thin_binary="$thin_dir/$safe_arch"
+              mkdir -p "$thin_dir"
+              existing_thin_archs="$(lipo -archs "$thin_binary" 2>/dev/null || true)"
+              if [[ ! -s "$thin_binary" ]] || [[ "$existing_thin_archs" != "$arch" ]]; then
+                rm -f "$thin_binary"
+                if [[ "${#arch_array[@]}" -eq 1 ]]; then
+                  ln -s "$binary" "$thin_binary"
+                elif ! lipo -thin "$arch" "$binary" -output "$thin_binary"; then
+                  echo '::warning::A universal Mach-O slice could not be extracted; see artifact diagnostics (identity hidden).'
+                  rm -f "$thin_binary"
+                  continue
+                fi
+              fi
+              llvm-objdump --macho --private-header --arch="$arch" "$binary" > "$out/header_${safe_arch}.txt" 2>&1 || true
+              llvm-objdump --macho --private-headers --arch="$arch" "$binary" > "$out/load_commands_${safe_arch}.txt" 2>&1 || true
+              nm --macho --arch="$arch" -m "$binary" > "$out/nm_${safe_arch}.txt" 2>&1 || true
+              ipsw macho info "$binary" --arch "$arch" --header --loads --json \
+                > "$out/macho_info_${safe_arch}.json" 2> "$out/macho_info_${safe_arch}.stderr.txt" || true
+              ipsw macho info "$binary" --arch "$arch" --objc \
+                > "$out/objc_metadata_${safe_arch}.txt" 2> "$out/objc_metadata_${safe_arch}.stderr.txt" || true
+              ipsw macho info "$binary" --arch "$arch" --objc-refs \
+                > "$out/objc_references_${safe_arch}.txt" 2> "$out/objc_references_${safe_arch}.stderr.txt" || true
+              ipsw macho info "$binary" --arch "$arch" --symbols \
+                > "$out/ipsw_symbols_${safe_arch}.txt" 2> "$out/ipsw_symbols_${safe_arch}.stderr.txt" || true
+              ipsw macho info "$binary" --arch "$arch" --starts \
+                > "$out/function_starts_${safe_arch}.txt" 2> "$out/function_starts_${safe_arch}.stderr.txt" || true
+
+              ipsw class-dump "$binary" --arch "$arch" --headers --output "$objc_dir/headers_${safe_arch}" \
+                > "$objc_dir/class_dump_${safe_arch}.txt" 2>&1 || true
+              ipsw swift-dump "$binary" --arch "$arch" --demangle --extra --headers --output "$swift_dir/headers_${safe_arch}" \
+                > "$swift_dir/swift_dump_${safe_arch}.txt" 2>&1 || true
+
+              # One JSON-native r2pipe session per architecture; avoid shell redirection parsing.
+              r2_rc=0
+              set +e
+              is_main_binary=false
+              [[ "$binary" == "$MAIN_BINARY" ]] && is_main_binary=true
+              r2_timeout="${R2_ANALYSIS_TIMEOUT_SECONDS:-180}"
+              if [[ "$is_main_binary" == 'true' ]]; then
+                r2_timeout="${R2_MAIN_ANALYSIS_TIMEOUT_SECONDS:-600}"
+              fi
+              timeout --signal=TERM --kill-after=15s "$r2_timeout" \
+                "$PYTHON" "$r2_helper" "$thin_binary" "$out" "$safe_arch" "$is_main_binary" \
+                > "$out/r2pipe_${safe_arch}.log" 2> "$out/r2pipe_${safe_arch}.stderr.txt"
+              r2_rc=$?
+              set -e
+              if [[ "$r2_rc" -ne 0 ]]; then
+                echo "[]" > "$out/functions_${safe_arch}.json"
+                echo "[]" > "$out/strings_${safe_arch}.json"
+                "$PYTHON" - "$out/function_status_${safe_arch}.json" "$safe_arch" "$r2_rc" "$thin_binary" "$is_main_binary" <<'PYR2FAIL'
+          import json, pathlib, sys
+          target, arch, code = pathlib.Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+          binary, is_main = pathlib.Path(sys.argv[4]), sys.argv[5].lower() == 'true'
+          state = 'analysis_timeout' if code == 124 or code == 137 else 'radare2_process_failed'
+          target.write_text(json.dumps({'arch': arch, 'binary': str(binary), 'is_main_binary': is_main,
+              'status': state, 'encrypted': False, 'cryptid': None, 'function_count': 0,
+              'exit_code': code,
+              'error': 'The bounded r2pipe analysis process did not complete; inspect r2pipe stderr.'}, indent=2), encoding='utf-8')
+          PYR2FAIL
+                echo "::warning::A Mach-O architecture could not be indexed by radare2 (exit $r2_rc); detailed identity is hidden."
+              fi
+
+
+              # ipsw macho disass 支持 ARM64；其它架构保留符号/元数据，不尝试错误反汇编。
+              if [[ "$FULL_DISASSEMBLY" == 'true' && ( "$arch" == 'arm64' || "$arch" == 'arm64e' ) ]]; then
+                if ! ipsw macho disass "$binary" --arch "$arch" --section __TEXT_EXEC.__text --json --quiet \
+                    > "$out/disassembly_${safe_arch}.json" 2> "$out/disassembly_${safe_arch}.stderr.txt"; then
+                  ipsw macho disass "$binary" --arch "$arch" --section __TEXT.__text --json --quiet \
+                    > "$out/disassembly_${safe_arch}.json" 2> "$out/disassembly_${safe_arch}.fallback.stderr.txt" || true
+                fi
+                if [[ ! -s "$out/disassembly_${safe_arch}.json" ]]; then
+                  echo 'No disassembly produced. The slice may be encrypted, unsupported, or use a different text section.' \
+                    > "$out/disassembly_${safe_arch}.status.txt"
+                fi
+              fi
+            done
+          done < "$macho_file_list"
+
+          if [[ "$binary_count" -eq 0 ]]; then
+            echo '::error::在 .app 内没有发现 Mach-O 文件。'
+            exit 1
+          fi
+          # Summarize per-architecture indexing states for final validation; never print app identity.
+          "$PYTHON" - "$ANALYSIS_DIR/macho" <<'PYSTATUS'
+          import json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          statuses = []
+          for path in sorted(root.glob('**/function_status_*.json')):
+              try:
+                  statuses.append(json.loads(path.read_text(encoding='utf-8')))
+              except Exception as exc:
+                  statuses.append({'status':'status_json_invalid', 'function_count':0, 'error':str(exc)})
+          payload = {
+              'architecture_records': len(statuses),
+              'function_count': sum(int(item.get('function_count', 0) or 0) for item in statuses),
+              'encrypted_architectures': sum(bool(item.get('encrypted')) for item in statuses),
+              'indexed_architectures': sum(item.get('status') == 'indexed' for item in statuses),
+              'failed_architectures': sum(item.get('status') in {'analysis_timeout','radare2_process_failed','radare2_error','status_json_invalid','no_functions_found'} for item in statuses),
+              'main_executable_architectures': sum(bool(item.get('is_main_binary')) for item in statuses),
+              'main_executable_functions': sum(int(item.get('function_count', 0) or 0) for item in statuses if item.get('is_main_binary')) ,
+              'main_executable_encrypted': any(bool(item.get('is_main_binary')) and bool(item.get('encrypted')) for item in statuses),
+              'statuses': statuses,
+          }
+          (root / 'function_analysis_status.json').write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+          print('[macho-index-summary] ' + json.dumps({k:v for k,v in payload.items() if k != 'statuses'}))
+          PYSTATUS
+
+          echo "MACHO_BINARY_COUNT=$binary_count" >> "$GITHUB_ENV"
+          echo "Mach-O files scanned: $binary_count (identity hidden)"
+
+      - name: Build UI page, control and feature candidates
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$PYTHON" - "$APP_DIR" "$ANALYSIS_DIR" <<'PY'
+          import csv, json, pathlib, re, sys
+          app, root = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+          objc_root, swift_root, macho_root = root / 'objc', root / 'swift', root / 'macho'
+
+          screen_re = re.compile(r'(ViewController|ViewModel|Coordinator|Router|Screen|Page|Tab|Cell|ReusableView|Header|Footer|Popup|Modal|Sheet|Dialog|View)$', re.I)
+          framework_re = re.compile(r'UIKit|SwiftUI|UIHostingController|UIViewController|UIView|NSView|ReactNative|Flutter|WKWebView|AsyncDisplayKit|Texture|SnapKit|Masonry')
+          action_re = re.compile(r'(IBAction|didSelect|shouldSelect|onTap|tap|Tapped|Pressed|Clicked|submit|confirm|cancel|save|delete|open|close|dismiss|present|push|navigate|viewDidLoad|viewWillAppear|viewDidAppear)', re.I)
+          nav_re = re.compile(r'(pushViewController|presentViewController|performSegueWithIdentifier|showViewController|setViewControllers|dismissViewController|NavigationStack|NavigationLink|navigationDestination|TabView|UIHostingController)', re.I)
+          known_system_prefixes = ('UI', 'NS', 'Swift', 'CA', 'MK', 'WK', 'SK', 'AV', 'CF', 'CT', 'CG')
+
+          class_rows, action_rows, nav_rows, framework_hits = [], [], [], []
+          text_files = list(objc_root.rglob('*.txt')) + list(objc_root.rglob('*.h')) + list(swift_root.rglob('*.txt')) + list(swift_root.rglob('*.swift')) + list(macho_root.rglob('*.txt'))
+          seen_classes = set()
+          seen_actions = set()
+          seen_nav = set()
+
+          for path in text_files:
+              try:
+                  content = path.read_text(errors='ignore')
+              except OSError:
+                  continue
+              rel = str(path.relative_to(root))
+              for match in framework_re.finditer(content):
+                  value = match.group(0)
+                  if value not in framework_hits:
+                      framework_hits.append(value)
+
+              # Objective-C class / protocol declarations from generated headers and metadata.
+              for match in re.finditer(r'@interface\s+([A-Za-z_$][\w$]*)\s*(?::\s*([A-Za-z_$][\w$]*))?', content):
+                  name, parent = match.group(1), match.group(2) or ''
+                  key = (name, rel)
+                  if key not in seen_classes:
+                      seen_classes.add(key)
+                      likely_screen = bool(screen_re.search(name)) and not name.startswith(known_system_prefixes)
+                      class_rows.append({'name': name, 'parent': parent, 'candidate_type': 'page_or_component_candidate' if likely_screen else 'class', 'evidence_file': rel, 'confidence': 'name-based candidate' if likely_screen else 'class metadata'})
+
+              # Swift type declarations; retain names and evidence file only.
+              for match in re.finditer(r'\b(?:class|struct|enum|protocol)\s+([A-Za-z_$][\w$]*)', content):
+                  name = match.group(1)
+                  key = (name, rel)
+                  if key not in seen_classes:
+                      seen_classes.add(key)
+                      likely_screen = bool(screen_re.search(name)) and not name.startswith(known_system_prefixes)
+                      class_rows.append({'name': name, 'parent': '', 'candidate_type': 'page_or_component_candidate' if likely_screen else 'swift_type', 'evidence_file': rel, 'confidence': 'name-based candidate' if likely_screen else 'type metadata'})
+
+              # Action-like method/selector evidence. No claim that the method is reachable.
+              for line in content.splitlines():
+                  stripped = line.strip()
+                  if not stripped or not action_re.search(stripped):
+                      continue
+                  if len(stripped) > 500:
+                      continue
+                  key = (rel, stripped)
+                  if key not in seen_actions:
+                      seen_actions.add(key)
+                      action_rows.append({'evidence_file': rel, 'method_or_symbol_candidate': stripped, 'confidence': 'static method-name clue'})
+
+              for line in content.splitlines():
+                  if not nav_re.search(line):
+                      continue
+                  stripped = line.strip()
+                  if len(stripped) > 500:
+                      continue
+                  key = (rel, stripped)
+                  if key not in seen_nav:
+                      seen_nav.add(key)
+                      nav_rows.append({'evidence_file': rel, 'navigation_api_candidate': stripped, 'confidence': 'static navigation clue'})
+
+          def write_csv(path, rows, fields):
+              with path.open('w', newline='', encoding='utf-8-sig') as f:
+                  writer = csv.DictWriter(f, fieldnames=fields)
+                  writer.writeheader()
+                  writer.writerows(rows)
+
+          write_csv(root / 'feature_map.csv', class_rows + [
+              {'name': r['method_or_symbol_candidate'], 'parent': '', 'candidate_type': 'interaction_method_candidate', 'evidence_file': r['evidence_file'], 'confidence': r['confidence']}
+              for r in action_rows
+          ], ['name', 'parent', 'candidate_type', 'evidence_file', 'confidence'])
+          write_csv(root / 'ui_analysis' / 'navigation_candidates.csv', nav_rows, ['evidence_file', 'navigation_api_candidate', 'confidence'])
+          write_csv(root / 'ui_analysis' / 'interaction_candidates.csv', action_rows, ['evidence_file', 'method_or_symbol_candidate', 'confidence'])
+
+          ui_manifest = root / 'ui_analysis' / 'ui_files_manifest.csv'
+          try:
+              with ui_manifest.open(encoding='utf-8-sig', newline='') as f:
+                  ui_files = list(csv.DictReader(f))
+          except Exception:
+              ui_files = []
+
+          summary = {
+              'ui_definition_file_count': len(ui_files),
+              'objc_or_swift_type_candidates': len(class_rows),
+              'interaction_method_candidates': len(action_rows),
+              'navigation_api_candidates': len(nav_rows),
+              'ui_framework_indicators': sorted(framework_hits),
+              'notes': [
+                  'All candidates are static clues, not confirmed runtime screens or verified behavior.',
+                  'Actual page order, conditional flows, button outcomes and dynamically built views require runtime interaction capture.'
+              ]
+          }
+          (root / 'ui_analysis' / 'ui_static_map.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
+
+          md = ['# Static UI / Feature Map', '',
+                '> 下列页面、控件和导航均为静态候选线索；不能仅凭类名确认真实页面，也不能证明某按钮在运行时可达。', '',
+                '## Summary',
+                f"- UI definition files/directories: {len(ui_files)}",
+                f"- Class/type candidates: {len(class_rows)}",
+                f"- Interaction method candidates: {len(action_rows)}",
+                f"- Navigation API candidates: {len(nav_rows)}",
+                f"- UI framework indicators: {', '.join(sorted(framework_hits)) or 'No clear marker found'}", '',
+                '## Page / component candidates', '']
+          candidates = [r for r in class_rows if r['candidate_type'] == 'page_or_component_candidate']
+          if candidates:
+              md += [f"- `{r['name']}` (evidence: `{r['evidence_file']}`; {r['confidence']})" for r in candidates[:500]]
+          else:
+              md.append('- No clear page/component name found. Check Swift metadata, symbols and runtime capture.')
+          md += ['', '## Interaction method candidates', '']
+          md += [f"- `{r['method_or_symbol_candidate']}` — `{r['evidence_file']}`" for r in action_rows[:300]] or ['- No obvious action-like method names found.']
+          md += ['', '## Navigation API candidates', '']
+          md += [f"- `{r['navigation_api_candidate']}` — `{r['evidence_file']}`" for r in nav_rows[:200]] or ['- No obvious navigation API references found.']
+          md += ['', '## Interpretation',
+                 '- `feature_map.csv` 汇总类型、页面/组件候选和交互方法名线索。',
+                 '- `navigation_candidates.csv` 汇总导航 API 的静态出现位置。',
+                 '- 要确认每个按钮的真实行为，需要动态操作 App 并观察状态变化、调用栈和页面层级。', '']
+          (root / 'ui_analysis' / 'ui_static_map.md').write_text('\n'.join(md), encoding='utf-8')
+          PY
+
+      - name: Build function-level pseudocode and feature implementation map
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$ANALYSIS_DIR/function_analysis"
+          "$PYTHON" - "$APP_DIR" "$ANALYSIS_DIR" "$WORK_DIR" <<'PY'
+          import csv, json, os, pathlib, re, shutil, subprocess, sys
+          from collections import defaultdict
+          from concurrent.futures import ThreadPoolExecutor
+
+          app, root, work = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
+          out_root = root / 'function_analysis'
+          out_root.mkdir(parents=True, exist_ok=True)
+
+          # 这些分类器只根据符号/方法名/界面文案生成候选，不代表已经验证了功能。
+          FEATURE_RULES = {
+              '导入': (r'import|openDocument|fileImporter|documentPicker|loadFile|readFile|decode|导入|选择文件|读取文件',
+                      '''伪代码框架（名称线索推断，需核对反编译函数）：
+          1. 接收用户选择的 URL / 文件标识；
+          2. 检查文件类型、可访问性和必要的安全作用域；
+          3. 读取数据并执行解析/解码；
+          4. 校验解析结果，转换为 App 内部模型；
+          5. 写入持久层并更新界面状态；
+          6. 对取消、权限失败、格式错误和写入失败分别返回错误状态。'''),
+              '导出': (r'export|saveTo|writeFile|documentExport|share|activityView|导出|分享|输出',
+                      '''伪代码框架（名称线索推断，需核对反编译函数）：
+          1. 获取当前选中对象或待导出数据；
+          2. 将内部模型序列化为目标格式；
+          3. 写入临时文件并检查写入结果；
+          4. 调起系统文档导出/分享界面；
+          5. 在完成、取消或失败后清理临时资源并更新状态。'''),
+              '删除': (r'delete|remove|erase|trash|uninstall|删除|移除|卸载',
+                      '''伪代码框架（名称线索推断，需核对反编译函数）：
+          1. 读取待删除对象及其标识；
+          2. 检查对象是否存在、是否允许删除；
+          3. 按 UI 设计请求确认（若存在确认弹窗）；
+          4. 调用仓储层/文件系统删除目标；
+          5. 处理关联数据与缓存；
+          6. 刷新列表或发布删除结果，并呈现失败原因。'''),
+              '保存': (r'save|persist|store|write|update|commit|保存|存储|写入|更新',
+                      '''伪代码框架（名称线索推断，需核对反编译函数）：
+          1. 收集界面输入并执行字段校验；
+          2. 构造或更新领域模型；
+          3. 调用数据仓储/偏好设置层提交变更；
+          4. 检查持久化结果；
+          5. 更新内存状态、界面提示和必要的缓存。'''),
+              '搜索': (r'search|filter|query|predicate|fetchResults|搜索|筛选|查询',
+                      '''伪代码框架（名称线索推断，需核对反编译函数）：
+          1. 接收查询文本或筛选条件；
+          2. 规范化输入（空白、大小写、非法条件）；
+          3. 从内存集合或数据仓储执行过滤/查询；
+          4. 按相关性或既定规则排序；
+          5. 发布结果、空结果和错误状态。'''),
+              '身份验证': (r'login|logout|auth|credential|token|keychain|signIn|signOut|登录|退出登录|认证|凭据',
+                      '''伪代码框架（名称线索推断，需核对反编译函数）：
+          1. 收集并校验凭据；
+          2. 调用认证服务或本地凭据验证；
+          3. 对异步结果区分成功、拒绝、网络错误和取消；
+          4. 将会话凭据写入适当的安全存储（若反编译证据显示使用）；
+          5. 更新登录状态并触发后续导航。'''),
+              '安装/部署': (r'install|installer|deploy|package|sign|provision|安装|部署|打包|签名',
+                      '''伪代码框架（名称线索推断，需核对反编译函数）：
+          1. 接收待处理包/目标对象；
+          2. 检查输入、版本、格式及运行环境条件；
+          3. 准备临时目录和所需元数据；
+          4. 调用系统框架或明确出现的安装/部署接口；
+          5. 监听任务结果并整理错误码；
+          6. 清理临时资源并更新任务状态。
+          注：只有发现对应系统 API 或调用链时，才可确认具体安装机制。'''),
+              '媒体播放': (r'play|pause|resume|stop|seek|AVPlayer|audio|video|player|播放|暂停|停止|媒体',
+                      '''伪代码框架（名称线索推断，需核对反编译函数）：
+          1. 解析媒体资源标识并创建/复用播放对象；
+          2. 配置播放项、音频会话和观察者（仅在存在相应证据时）；
+          3. 根据操作分支执行 play/pause/seek/stop；
+          4. 监听播放状态、时间和错误回调；
+          5. 同步进度与播放状态到界面。'''),
+              '设置': (r'setting|preferences|defaults|configuration|toggle|option|设置|偏好设置|开关|选项',
+                      '''伪代码框架（名称线索推断，需核对反编译函数）：
+          1. 读取当前设置值及默认值；
+          2. 接收控件变更并校验可用范围；
+          3. 写入偏好设置/配置存储；
+          4. 对需要即时生效的设置通知相关模块；
+          5. 在界面重新读取并显示最终状态。'''),
+              '网络请求': (r'URLSession|Alamofire|AFNetworking|HTTP|request|response|downloadTask|uploadTask|fetchRemote|Network|网络请求|网络|响应|上传|下载',
+                      '''伪代码框架（名称/API 线索推断，需核对反编译函数）：
+          1. 构造请求参数和请求对象；
+          2. 设置请求方法、必要头部和超时配置（以实际代码为准）；
+          3. 发起异步请求并处理回调/async-await 结果；
+          4. 校验状态码和响应数据，执行解码/模型映射；
+          5. 将成功、失败、取消和超时状态返回调用方。'''),
+              '权限处理': (r'Authorization|requestAccess|requestPermission|UsageDescription|PHPhotoLibrary|AVCapture|requestWhenInUse|requestAlways|CNContactStore|权限|授权|相册|相机|联系人',
+                      '''伪代码框架（系统 API 线索推断，需核对反编译函数）：
+          1. 查询当前授权状态；
+          2. 若状态未决定则发起系统授权请求；
+          3. 在异步回调中区分已授权、拒绝、受限和未知状态；
+          4. 仅在授权满足条件时继续访问对应资源；
+          5. 将拒绝状态映射为界面提示或设置页引导。'''),
+              '数据库/缓存': (r'CoreData|NSManagedObject|SQLite|GRDB|Realm|FMDatabase|database|repository|cache|fetchRequest|数据库|缓存|记录',
+                      '''伪代码框架（符号/API 线索推断，需核对反编译函数）：
+          1. 根据主键或查询条件构造读取请求；
+          2. 访问数据库/缓存层并处理事务边界；
+          3. 将记录映射为业务模型；
+          4. 对新增、更新和删除检查提交结果；
+          5. 在缓存失效或数据变更后通知上层刷新。'''),
+              '通知': (r'UNUserNotification|notification|addObserver|NotificationCenter|pushToken|APNs|通知|推送',
+                      '''伪代码框架（符号/API 线索推断，需核对反编译函数）：
+          1. 检查通知授权或注册状态；
+          2. 注册本地/远程通知并接收系统回调；
+          3. 解析通知内容和路由参数；
+          4. 根据 App 前台/后台状态选择展示或跳转；
+          5. 更新通知相关状态并避免重复处理。'''),
+              '支付': (r'SKPayment|StoreKit|purchase|transaction|receipt|Product\.purchase|Payment|支付|购买|订阅|收据',
+                      '''伪代码框架（符号/API 线索推断，需核对反编译函数）：
+          1. 读取商品标识并请求商品信息；
+          2. 检查购买能力和用户操作状态；
+          3. 发起支付并监听交易状态；
+          4. 校验交易/收据结果并处理恢复购买；
+          5. 更新权益状态并完成必要的交易收尾。
+          注：仅发现命名线索不足以证明支付已完成或收据校验方式。'''),
+              '剪贴板': (r'UIPasteboard|pasteboard|stringForPasteboard|copyToClipboard|clipboard|剪贴板|复制|粘贴',
+                      '''伪代码框架（系统 API 线索推断，需核对反编译函数）：
+          1. 读取当前目标内容或用户选择；
+          2. 按文本/URL/数据类型构造剪贴板内容；
+          3. 调用系统剪贴板读写接口；
+          4. 根据系统限制处理读取为空或写入失败；
+          5. 更新复制/粘贴操作反馈。'''),
+              '导航/页面': (r'ViewController|Coordinator|Router|Screen|Page|pushViewController|presentViewController|Navigation|页面|导航|返回|打开页面',
+                      '''推断检查点：识别路由入口、目标控制器构造、参数传递、push/present 调用和返回结果处理。只有实际伪代码/调用引用出现时才把步骤列为已观察行为。'''),
+              '应用生命周期': (r'applicationDidFinishLaunching|sceneDidBecomeActive|sceneWillEnterForeground|applicationWillTerminate|willResignActive|didBecomeActive|生命周期|启动初始化',
+                      '''检查启动入口、依赖初始化顺序、持久化状态恢复、观察者注册及前后台切换回调。'''),
+              '列表加载/刷新': (r'loadItems|reloadData|refresh|fetchNext|pagination|UITableView|UICollectionView|ListView|列表|刷新|分页|加载列表',
+                      '''检查数据请求入口、分页参数、加载状态、空态/错误态分支、数据源更新和 UI 刷新调用。'''),
+              '创建/编辑': (r'create|insert|newItem|edit|updateItem|saveChanges|添加|新建|创建|编辑|修改',
+                      '''检查表单输入、模型构造/修改、字段校验、持久化调用以及成功/失败后的界面状态。'''),
+              '表单校验': (r'validate|validation|isValid|shouldEnable|textFieldShould|正则|校验|验证输入|必填',
+                      '''检查逐字段条件、范围/格式检查、错误码或错误文案生成，以及校验失败时是否阻止提交。'''),
+              '文件访问/预览': (r'UIDocument|NSFileCoordinator|NSFileAccess|FileHandle|contentsOfFile|readData|QuickLook|QLPreview|文件访问|文件预览',
+                      '''检查 URL/文件句柄来源、文件协调/安全作用域、读取范围、格式识别、预览控制器及访问失败路径。'''),
+              '上传/下载': (r'upload|download|URLSessionUploadTask|URLSessionDownloadTask|resumeData|上传|下载|断点续传',
+                      '''检查任务创建、请求/文件参数、进度回调、取消/恢复、完成回调、临时文件落盘与错误分支。'''),
+              '加密/解密': (r'CCCrypt|SecKey|CryptoKit|CommonCrypto|AES|RSA|SHA256|HMAC|encrypt|decrypt|加密|解密|摘要',
+                      '''检查算法 API、输入输出缓冲区、密钥/IV 来源、数据长度与错误返回；不推断未出现的算法或密钥来源。'''),
+              '生物识别': (r'LAContext|evaluatePolicy|biometry|TouchID|FaceID|生物识别|面容|指纹',
+                      '''检查可用性判断、策略类型、异步授权回调、失败/取消分支及授权后续调用。'''),
+              '后台任务': (r'BGTaskScheduler|beginBackgroundTask|backgroundTask|BGProcessingTask|后台任务|后台刷新',
+                      '''检查任务注册标识、调度条件、执行入口、过期回调、完成标记和资源清理。'''),
+              '错误处理/重试': (r'retry|recover|NSError|localizedDescription|errorHandler|didFail|失败|重试|错误处理',
+                      '''检查错误来源、错误类型映射、重试条件/次数、退避策略（如有证据）及最终错误呈现。'''),
+              '深链/URL 路由': (r'openURL|continueUserActivity|URLComponents|URLScheme|universalLink|DeepLink|深链|URL 路由|通用链接',
+                      '''检查 URL 接收回调、scheme/host/path 解析、参数校验、目标页面映射和无效链接处理。'''),
+              '序列化/反序列化': (r'JSONEncoder|JSONDecoder|Codable|PropertyListEncoder|PropertyListDecoder|NSKeyedArchiver|NSKeyedUnarchiver|serialize|deserialize|序列化|反序列化',
+                      '''检查输入格式、解码模型、必需字段、兼容性默认值、编码输出和解析异常分支。'''),
+              '日志/分析': (r'OSLog|Logger|os_log|Analytics|trackEvent|MetricKit|Crashlytics|Sentry|埋点|日志|分析事件',
+                      '''检查事件名称、触发时机、属性构造、日志级别和错误记录；避免把日志调用推断为业务行为。'''),
+              '网页与 WebView': (r'WKWebView|UIWebView|WKNavigationDelegate|WKScriptMessageHandler|JavaScriptCore|webView|网页|浏览器', '检查 WebView 创建、导航代理、脚本消息桥、内容进程配置与导航策略。'),
+              '定位与地图': (r'CoreLocation|CLLocationManager|CLGeocoder|MapKit|MKMapView|地理位置|定位|地图', '检查定位授权、精度/后台配置、位置更新入口及地图展示调用。'),
+              '蓝牙与外设': (r'CoreBluetooth|CBCentralManager|CBPeripheral|EAAccessory|ExternalAccessory|蓝牙|外设', '检查蓝牙中央/外设角色、扫描/连接/服务发现调用及外设协议声明。'),
+              '相机与麦克风': (r'AVCapture|AVAudioSession|AVAudioRecorder|AVAudioEngine|UIImagePickerController|相机|麦克风|录音|拍摄', '检查媒体授权、采集会话、输入输出设备及录制/拍摄流程。'),
+              '照片与媒体库': (r'Photos|PHPhotoLibrary|PHAsset|PhotoKit|PHPicker|照片|相册|媒体库', '检查照片授权等级、资源查询、编辑请求与导入/导出流程。'),
+              '联系人与日历': (r'Contacts|CNContactStore|EventKit|EKEventStore|联系人|通讯录|日历', '检查联系人/日历授权、查询谓词、字段读取和写入操作。'),
+              '位置以外的传感器': (r'CoreMotion|CMMotionManager|CMHeadphoneMotionManager|CMPedometer|传感器|陀螺仪|加速度计', '检查传感器可用性、采样频率、更新回调和后台限制。'),
+              '健康数据': (r'HealthKit|HKHealthStore|HKObjectQuery|HKSampleQuery|健康数据|HealthKit', '检查 HealthKit 类型、读写权限请求和查询入口；不推断用户实际健康数据。'),
+              '云同步与 iCloud': (r'CloudKit|CKContainer|CKDatabase|NSUbiquitousKeyValueStore|ubiquity|iCloud|云同步', '检查容器标识、CloudKit 数据库操作、iCloud 文件协调和同步触发点。'),
+              '推送与通知扩展': (r'UNNotificationServiceExtension|UNNotificationContentExtension|UNUserNotificationCenter|通知扩展|推送扩展', '检查通知扩展入口、内容修改回调和通知类别处理。'),
+              '小组件与 App Intents': (r'WidgetKit|WidgetExtension|AppIntents|AppIntent|TimelineProvider|小组件|快捷指令', '检查 Widget 时间线提供者、Intent 参数模型和系统入口声明。'),
+              '机器学习与视觉': (r'CoreML|MLModel|Vision|VNRecognize|VNDetect|NaturalLanguage|NLLanguage|机器学习|图像识别', '检查模型资源、推理入口、Vision 请求和自然语言处理 API。'),
+              'AR 与图形': (r'ARKit|RealityKit|SceneKit|Metal|CAMetalLayer|MTLDevice|增强现实|渲染', '检查渲染设备初始化、图形资源创建和 AR 会话配置。'),
+              '应用组与共享容器': (r'group\.|containerURLForSecurityApplicationGroupIdentifier|sharedContainer|App Group|共享容器', '与签名 entitlements 中的 App Groups 对照，确认共享容器使用线索。'),
+              '密钥链与凭据存储': (r'SecItem(Add|CopyMatching|Update|Delete)|kSecClass|Keychain|keychain|凭据存储|密钥链', '检查 Keychain API 使用点、访问控制标志和存储/读取/删除路径。'),
+              '系统扩展与分享': (r'ExtensionContext|NSExtension|ShareExtension|ActionExtension|FileProvider|BroadcastUploadExtension|扩展', '关联 appex bundle、扩展点声明、主应用与扩展之间的数据交换。'),
+              '并发与异步任务': (r'async|await|Task\.|DispatchQueue|OperationQueue|NSOperation|Continuation|Actor|并发|异步', '检查 Swift concurrency、GCD、OperationQueue、取消和回调路径。'),
+              '崩溃与诊断': (r'Crashlytics|Sentry|MetricKit|MXMetricManager|NSException|SIGABRT|crash|diagnostic|崩溃|诊断', '检查崩溃上报/诊断 SDK 符号和异常处理线索。'),
+          }
+
+          def safe_name(value):
+              return re.sub(r'[^A-Za-z0-9._-]', '_', str(value))
+
+          def read_json(path):
+              try:
+                  raw = path.read_text(encoding='utf-8', errors='replace').strip()
+                  if not raw:
+                      return None
+                  try:
+                      return json.loads(raw)
+                  except Exception:
+                      # 某些工具版本会在 JSON 前后输出提示，只提取最外层数组/对象。
+                      for opener, closer in (('[', ']'), ('{', '}')):
+                          start, end = raw.find(opener), raw.rfind(closer)
+                          if start >= 0 and end > start:
+                              try:
+                                  return json.loads(raw[start:end + 1])
+                              except Exception:
+                                  pass
+              except OSError:
+                  pass
+              return None
+
+          def as_int(value):
+              if isinstance(value, int):
+                  return value
+              if isinstance(value, str):
+                  try:
+                      return int(value, 0)
+                  except Exception:
+                      try:
+                          return int(value)
+                      except Exception:
+                          return 0
+              return 0
+
+          def prepare_thin_binary(source, arch, target):
+              """Return an architecture-specific Mach-O. Symlink thin inputs; slice only fat inputs."""
+              source = pathlib.Path(source)
+              target = pathlib.Path(target)
+              if not source.is_file():
+                  return None
+              target.parent.mkdir(parents=True, exist_ok=True)
+
+              def arches_for(path):
+                  try:
+                      proc = subprocess.run(['lipo', '-archs', str(path)], capture_output=True,
+                                            text=True, timeout=15)
+                      return proc.stdout.strip().split() if proc.returncode == 0 else []
+                  except Exception:
+                      return []
+
+              if target.is_file() and target.stat().st_size:
+                  existing_arches = arches_for(target)
+                  if existing_arches == [arch]:
+                      return target
+                  target.unlink(missing_ok=True)
+
+              source_arches = arches_for(source)
+              if arch not in source_arches:
+                  return None
+              if len(source_arches) == 1:
+                  target.symlink_to(source.resolve())
+                  return target
+
+              result = subprocess.run(['lipo', '-thin', arch, str(source), '-output', str(target)],
+                                      capture_output=True, text=True, timeout=30)
+              if result.returncode == 0 and target.is_file() and target.stat().st_size:
+                  return target
+              target.unlink(missing_ok=True)
+              return None
+
+          def feature_categories(text):
+              value = str(text or '')
+              return [label for label, (pattern, _) in FEATURE_RULES.items()
+                      if re.search(pattern, value, re.I)]
+
+          def run_decompiler(binary, address):
+              # 使用 radare2 的 pdc 生成近似伪代码；不是源码恢复，也不保证每个架构/函数都能成功。
+              try:
+                  proc = subprocess.run(
+                      ['r2', '-q', '-c', f'af @ 0x{address:x}; pdc @ 0x{address:x}', str(binary)],
+                      capture_output=True, text=True, errors='replace', timeout=45
+                  )
+                  text = (proc.stdout or '').strip()
+                  if proc.stderr.strip():
+                      text += ('\n\n[stderr]\n' + proc.stderr.strip())
+                  return text[:24000], proc.returncode
+              except subprocess.TimeoutExpired:
+                  return '[伪代码生成超时；请在本地 Ghidra/IDA/radare2 中单独分析该地址。]', 124
+              except Exception as exc:
+                  return f'[伪代码生成失败：{exc}]', 1
+
+          all_functions, all_strings, feature_groups = [], [], defaultdict(list)
+          processed_binaries = 0
+          pseudocode_total = 0
+          per_binary_limit = int(os.environ.get('MAX_PSEUDOCODE_PER_BINARY', '0'))
+          max_global_pseudocode = int(os.environ.get('MAX_PSEUDOCODE_TOTAL', '0'))
+          full_pseudocode = os.environ.get('FULL_PSEUDOCODE', 'true').lower() in {'1','true','yes','on'}
+
+          def available_cpu_count():
+              count = os.cpu_count() or 1
+              # Respect cgroup v2 CPU quota when the runner is containerized.
+              try:
+                  quota, period = open('/sys/fs/cgroup/cpu.max', encoding='ascii').read().split()[:2]
+                  if quota != 'max':
+                      count = min(count, max(1, (int(quota) + int(period) - 1) // int(period)))
+              except Exception:
+                  pass
+              return max(1, count)
+
+          def available_ram_gb():
+              host_available = 1
+              try:
+                  with open('/proc/meminfo', encoding='ascii') as stream:
+                      for line in stream:
+                          if line.startswith('MemAvailable:'):
+                              host_available = max(1, int(line.split()[1]) // (1024 * 1024))
+                              break
+              except Exception:
+                  host_available = max(1, (os.cpu_count() or 2) // 2)
+              # Respect cgroup v2 memory.max minus current use if a container memory cap exists.
+              try:
+                  limit_text = open('/sys/fs/cgroup/memory.max', encoding='ascii').read().strip()
+                  current_text = open('/sys/fs/cgroup/memory.current', encoding='ascii').read().strip()
+                  if limit_text != 'max':
+                      limit = int(limit_text)
+                      current = int(current_text)
+                      cgroup_available = max(1, (limit - current) // (1024 ** 3))
+                      host_available = min(host_available, cgroup_available)
+              except Exception:
+                  pass
+              return max(1, host_available)
+
+          def choose_workers(variable):
+              configured = int(os.environ.get(variable, '0') or 0)
+              if configured > 0:
+                  return max(1, configured)
+              # Budget approximately 2 GiB per targeted radare2 process; CPU count remains the hard cap.
+              return max(1, min(available_cpu_count(), available_ram_gb() // 2))
+
+          decompiler_workers = choose_workers('MAX_PARALLEL_DECOMPILERS')
+          decompiler_pool = ThreadPoolExecutor(max_workers=decompiler_workers)
+          print(f'[parallel] pseudocode workers={decompiler_workers}; detected CPU={available_cpu_count()}; available RAM={available_ram_gb()} GiB')
+
+          manifest_path = work / 'macho_files.nul'
+          if not manifest_path.is_file():
+              raise SystemExit('Mach-O manifest missing; the indexing stage must complete first.')
+          macho_paths = [pathlib.Path(os.fsdecode(item)) for item in manifest_path.read_bytes().split(b'\0') if item]
+          for binary in macho_paths:
+              if not binary.is_file():
+                  continue
+              relative = str(binary.relative_to(app))
+              binary_key = safe_name(relative)
+              binary_root = root / 'macho' / binary_key
+              try:
+                  arch_proc = subprocess.run(['lipo', '-archs', str(binary)], capture_output=True,
+                                             text=True, timeout=10)
+                  arches = arch_proc.stdout.strip().split() if arch_proc.returncode == 0 else []
+              except Exception:
+                  arches = []
+              if not arches:
+                  print('[warn] A Mach-O candidate had no readable architecture; identity hidden.')
+                  continue
+
+              for arch in arches:
+                  arch_key = safe_name(arch)
+                  fn_path = binary_root / f'functions_{arch_key}.json'
+                  string_path = binary_root / f'strings_{arch_key}.json'
+                  functions = read_json(fn_path)
+                  strings = read_json(string_path)
+                  if not isinstance(functions, list):
+                      functions = []
+                  if not isinstance(strings, list):
+                      strings = []
+
+                  arch_out = out_root / binary_key / arch_key
+                  arch_out.mkdir(parents=True, exist_ok=True)
+                  thin_path = work / 'thin_macho' / binary_key / arch_key
+                  thin_binary = prepare_thin_binary(binary, arch, thin_path)
+                  normalized = []
+                  for f in functions:
+                      if not isinstance(f, dict):
+                          continue
+                      address = as_int(f.get('offset') or f.get('addr'))
+                      if not address:
+                          continue
+                      name = str(f.get('name') or f.get('realname') or f'function_{address:x}')
+                      row = {
+                          'binary': relative, 'arch': arch, 'address': f'0x{address:x}',
+                          'name': name, 'size': as_int(f.get('size')),
+                          'basic_blocks': as_int(f.get('nbbs')),
+                          'instructions': as_int(f.get('ninstr')),
+                          'signature': str(f.get('signature') or ''),
+                          'calling_convention': str(f.get('calltype') or f.get('cc') or ''),
+                          'callrefs': json.dumps(f.get('callrefs', []), ensure_ascii=False),
+                          'codexrefs': json.dumps(f.get('codexrefs', []), ensure_ascii=False),
+                          'datarefs': json.dumps(f.get('datarefs', []), ensure_ascii=False),
+                      }
+                      normalized.append((row, address, f))
+                      all_functions.append(row)
+
+                  string_addr_map = {}
+                  for item in strings:
+                      if isinstance(item, dict):
+                          val = item.get('string') or item.get('name') or ''
+                          if val:
+                              raw_addr = item.get('vaddr') or item.get('paddr') or ''
+                              all_strings.append({'binary': relative, 'arch': arch,
+                                                  'address': raw_addr,
+                                                  'string': str(val)[:500]})
+                              parsed_addr = as_int(raw_addr)
+                              if parsed_addr:
+                                  string_addr_map[parsed_addr] = str(val)[:500]
+
+                  def reference_address(ref):
+                      if isinstance(ref, dict):
+                          for key in ('addr', 'at', 'to', 'target', 'paddr', 'vaddr'):
+                              if ref.get(key) is not None:
+                                  value = as_int(ref.get(key))
+                                  if value:
+                                      return value
+                      return as_int(ref)
+
+                  for row, address, raw_func in normalized:
+                      # aflj 的 callrefs/codexrefs 保留原始引用数据；不猜测引用方向。
+                      # 真实直接调用目标将在后续逐函数 pdfj 指令分析中解析。
+                      call_targets = []
+                      data_strings = []
+                      for ref in raw_func.get('datarefs', []) or []:
+                          target = reference_address(ref)
+                          if target in string_addr_map:
+                              data_strings.append(f"0x{target:x} {string_addr_map[target]}")
+                      row['call_targets'] = '; '.join(dict.fromkeys(call_targets))
+                      row['string_refs'] = '; '.join(dict.fromkeys(data_strings))
+
+                  # 优先反编译具有业务动作/页面语义的符号；无符号时退化为体量较大的函数候选。
+                  scored = []
+                  for row, address, raw_func in normalized:
+                      name = row['name']
+                      evidence_text = ' '.join((name, row.get('call_targets', ''), row.get('string_refs', '')))
+                      cats = feature_categories(evidence_text)
+                      score = 12 * len(cats)
+                      if row.get('call_targets'):
+                          score += 2
+                      if row.get('string_refs'):
+                          score += 2
+                      if re.search(r'[-+]\[[^]]+\s+[^]]+\]', name):
+                          score += 4
+                      if name.startswith(('sym.', 'method.', '-[', '+[', '_$s', '$s')):
+                          score += 2
+                      if row['instructions'] >= 8:
+                          score += 1
+                      if row['size'] > 0 and row['size'] < 12000:
+                          score += 1
+                      if score > 0:
+                          scored.append((score, row, address, cats))
+
+                  if full_pseudocode:
+                      # 完整模式：每个已识别函数都生成 pdc；不只分析命中功能关键词的函数。
+                      score_by_address = {address: (score, cats) for score, row, address, cats in scored}
+                      scored = []
+                      for row, address, raw_func in normalized:
+                          score, cats = score_by_address.get(address, (0, []))
+                          scored.append((score, row, address, cats))
+                  elif not scored:
+                      fallback = [x for x in normalized if 32 <= x[0]['size'] <= 12000]
+                      fallback.sort(key=lambda x: (x[0]['instructions'], x[0]['size']), reverse=True)
+                      scored = [(1, row, address, []) for row, address, _ in fallback]
+
+                  scored.sort(key=lambda x: (x[0], x[1]['instructions'], x[1]['size']), reverse=True)
+                  selected = scored if per_binary_limit <= 0 else scored[:per_binary_limit]
+                  if max_global_pseudocode > 0:
+                      selected = selected[:max(0, max_global_pseudocode - pseudocode_total)]
+                  index_rows = []
+                  batch_size = max(1, decompiler_workers * 2)
+                  for batch_start in range(0, len(selected), batch_size):
+                      batch = selected[batch_start:batch_start + batch_size]
+                      if thin_binary is None:
+                          pseudo_results = [('[无法生成该架构的 thin Mach-O 切片；已跳过 pdc。]', 1) for _ in batch]
+                      else:
+                          pseudo_results = list(decompiler_pool.map(
+                              lambda item: run_decompiler(thin_binary, item[2]), batch))
+                      for batch_offset, ((score, row, address, cats), (pseudo, rc)) in enumerate(zip(batch, pseudo_results), 1):
+                          rank = batch_start + batch_offset
+                          pseudocode_total += 1
+                          file_name = f'{rank:03d}_{address:x}.md'
+                          (arch_out / file_name).write_text(
+                              f"# {row['name']}\n\n"
+                              f"- Binary: `{relative}`\n- Architecture: `{arch}`\n"
+                              f"- Address: `{row['address']}`\n- Size: {row['size']} bytes\n"
+                              f"- Basic blocks / instructions: {row['basic_blocks']} / {row['instructions']}\n"
+                              f"- Feature-name candidates: {', '.join(cats) if cats else 'unclassified'}\n"
+                              f"- Call references: `{row['callrefs']}`\n"
+                              f"- Code references: `{row['codexrefs']}`\n"
+                              f"- Data references: `{row['datarefs']}`\n"
+                              f"- Resolved call targets: `{row.get('call_targets', '')}`\n"
+                              f"- Referenced strings (when xrefs resolve): `{row.get('string_refs', '')}`\n"
+                              f"- Function signature (if present in radare2 metadata): `{row.get('signature', '')}`\n"
+                              f"- Calling convention (if present): `{row.get('calling_convention', '')}`\n"
+                              f"- radare2 pdc exit code: {rc}\n\n"
+                              "## Approximate decompiler output\n\n```text\n"
+                              f"{pseudo or '[pdc 未返回内容；请参考同目录函数清单和原始反汇编]'}\n``\n",
+                              encoding='utf-8')
+                          index_rows.append({
+                              'rank': rank, 'binary': relative, 'arch': arch,
+                              'name': row['name'], 'address': row['address'],
+                              'size': row['size'], 'instructions': row['instructions'],
+                              'features': ';'.join(cats), 'pseudocode_file': file_name,
+                              'pdc_exit_code': rc,
+                          })
+                          for cat in cats:
+                              feature_groups[cat].append((row, pseudo, relative, arch, file_name))
+
+                  with (arch_out / 'decompiled_function_index.csv').open('w', newline='', encoding='utf-8-sig') as f:
+                      writer = csv.DictWriter(f, fieldnames=['rank','binary','arch','name','address','size','instructions','features','pseudocode_file','pdc_exit_code'])
+                      writer.writeheader(); writer.writerows(index_rows)
+                  processed_binaries += 1
+
+          # 全函数索引：即使没有生成伪代码，也保留地址和复杂度指标供后续人工定位。
+          decompiler_pool.shutdown(wait=True)
+          with (out_root / 'function_index.csv').open('w', newline='', encoding='utf-8-sig') as f:
+              fields = ['binary','arch','address','name','size','basic_blocks','instructions','signature','calling_convention','callrefs','codexrefs','datarefs','call_targets','string_refs']
+              writer = csv.DictWriter(f, fieldnames=fields); writer.writeheader(); writer.writerows(all_functions)
+          with (out_root / 'string_index.csv').open('w', newline='', encoding='utf-8-sig') as f:
+              fields = ['binary','arch','address','string']
+              writer = csv.DictWriter(f, fieldnames=fields); writer.writeheader(); writer.writerows(all_strings)
+
+          # 将既有静态方法候选和本地化文案也纳入功能索引，避免符号剥离时只剩 fcn. 地址。
+          name_only_features = defaultdict(list)
+          candidate_csvs = [root / 'feature_map.csv', root / 'ui_analysis' / 'interaction_candidates.csv']
+          for candidate_csv in candidate_csvs:
+              try:
+                  with candidate_csv.open(encoding='utf-8-sig', newline='') as f:
+                      for candidate in csv.DictReader(f):
+                          text_value = candidate.get('name') or candidate.get('method_or_symbol_candidate') or ''
+                          for cat in feature_categories(text_value):
+                              name_only_features[cat].append({
+                                  'candidate': str(text_value)[:300],
+                                  'evidence_file': candidate.get('evidence_file') or str(candidate_csv.relative_to(root)),
+                                  'confidence': candidate.get('confidence') or 'static symbol/name clue'
+                              })
+              except (OSError, ValueError):
+                  pass
+
+          def collect_text_values(value):
+              if isinstance(value, str):
+                  yield value
+              elif isinstance(value, dict):
+                  for nested in value.values():
+                      yield from collect_text_values(nested)
+              elif isinstance(value, list):
+                  for nested in value:
+                      yield from collect_text_values(nested)
+
+          localized_root = root / 'ui_analysis' / 'localized_text'
+          if localized_root.exists():
+              for localized_file in sorted(localized_root.glob('*.json')):
+                  localized_data = read_json(localized_file)
+                  if localized_data is None:
+                      continue
+                  for text_value in collect_text_values(localized_data):
+                      clean_text = re.sub(r'\s+', ' ', text_value).strip()
+                      if not clean_text or len(clean_text) > 240:
+                          continue
+                      for cat in feature_categories(clean_text):
+                          name_only_features[cat].append({
+                              'candidate': clean_text,
+                              'evidence_file': str(localized_file.relative_to(root)),
+                              'confidence': 'localized UI text clue; no function xref implied'
+                          })
+
+          # 为每种检测到的功能写出证据与近似实现。伪代码优先使用 pdc；通用流程骨架明确标注为推断。
+          md = [
+              '# Function-level / Feature-level Reverse Analysis', '',
+              '> 证据等级：函数伪代码来自 radare2 `pdc` 的近似反编译；初步功能类别由符号/方法名和已解析字符串匹配；直接调用关系以独立的 `pdfj` 指令分析为准。',
+              '> 反编译结果可能受优化、符号剥离、Swift ABI、间接调用和控制流混淆影响，不等同于原始 Swift/Objective-C 源码。', '',
+              '## 总览',
+              f'- 扫描到的 Mach-O / 架构单元：{processed_binaries}',
+              f'- 函数索引记录：{len(all_functions)}',
+              f'- 字符串索引记录：{len(all_strings)}',
+              f'- 已尝试生成 pdc 的函数：{pseudocode_total}（完整模式：{full_pseudocode}；全局上限：{("无限制" if max_global_pseudocode == 0 else max_global_pseudocode)}；每个二进制架构单元上限：{("无限制" if per_binary_limit == 0 else per_binary_limit)}）',
+              f'- Pseudocode parallel workers: {decompiler_workers}',
+              '- 全量函数索引（保留原始引用，不猜测调用方向）：`function_analysis/function_index.csv`',
+              '- 二进制字符串索引：`function_analysis/string_index.csv`', '',
+              '## 按功能分类的实现线索', ''
+          ]
+          if not feature_groups:
+              md += ['未能从当前 Mach-O 函数名中识别出明确功能类别。请先检查 `function_index.csv`，并结合 `objc/`、`swift/` 与运行时调用栈定位入口。', '']
+          for cat, (pattern, template) in FEATURE_RULES.items():
+              entries = feature_groups.get(cat, [])
+              name_entries = name_only_features.get(cat, [])
+              if not entries and not name_entries:
+                  continue
+              md += [f'### {cat}', '', f'- 匹配规则：`{pattern}`', f'- 关联函数候选数：{len(entries)}', '', '#### 证据函数', '']
+              seen = set()
+              for row, pseudo, binary_rel, arch, file_name in entries:
+                  key = (row['name'], row['address'], binary_rel, arch)
+                  if key in seen:
+                      continue
+                  seen.add(key)
+                  md.append(f"- `{row['name']}` — `{binary_rel}` / `{arch}` / `{row['address']}`；详细伪代码：`function_analysis/{safe_name(binary_rel)}/{safe_name(arch)}/{file_name}`")
+              if name_entries:
+                  md += ['', '#### 无法直接绑定地址的名称/文案线索', '']
+                  seen_names = set()
+                  for candidate in name_entries:
+                      key = (candidate['candidate'], candidate['evidence_file'])
+                      if key in seen_names:
+                          continue
+                      seen_names.add(key)
+                      md.append(f"- `{candidate['candidate']}` — `{candidate['evidence_file']}`；{candidate['confidence']}")
+              md += ['', '#### 大致实现流程（推断模板，不能单独作为事实）', '', '```text', template, '```', '']
+
+          md += [
+              '## 阅读与验证方法', '',
+              '1. 先在 `function_index.csv` 按类名、方法名、指令数筛选入口函数。',
+              '2. 打开对应架构目录的 `decompiled_function_index.csv` 和 `NNN_<地址>.md`，查看 pdc 伪代码。',
+              '3. `function_index.csv` 中保留 radare2 原始 `callrefs` / `codexrefs` / `datarefs`；实际直接调用关系以 `callgraph_edges.csv` 的 `pdfj` 指令地址解析结果为准。',
+              '4. 如果函数被剥离符号，报告还会使用现有方法候选和本地化文案提供名称级线索，但不会伪装成已绑定的函数调用。',
+              '5. 默认完整模式会对已识别函数逐一尝试 pdc；环境变量 MAX_PSEUDOCODE_PER_BINARY / MAX_PSEUDOCODE_TOTAL 可设置正数限额，0 表示不设人工数量上限。',
+              '6. 将静态候选与 `ui_analysis/interaction_candidates.csv`、本地化文案、Frida 运行时点击调用栈进行交叉验证。',
+              '7. 对 SwiftUI 闭包、协议派发、async/await、泛型特化或 stripped binary，必要时转用 Ghidra/IDA 并在运行时观察。', '',
+              '## 结论限制', '',
+              '- 不能保证每个 UI 功能都对应一个独立函数；一个功能可能跨多个类/函数，一个函数也可能服务多个功能。',
+              '- 类名和方法名只能说明命名意图；没有调用关系或运行时证据时，不应断言按钮实际执行了该操作。',
+              '- `pdc` 是近似伪代码，无法恢复原始变量名、注释、完整类型信息或服务端逻辑。',
+              '- 若分析对象是加密/未解密的 Mach-O，函数清单和伪代码可能为空或不完整。', ''
+          ]
+          (out_root / 'FEATURE_PSEUDOCODE.md').write_text('\n'.join(md), encoding='utf-8')
+          print(f'Function index rows: {len(all_functions)}; pdc attempts: {pseudocode_total}; feature groups: {len(feature_groups)}')
+          PY
+
+      - name: Build per-function control-flow and feature implementation dossiers
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$PYTHON" - "$APP_DIR" "$ANALYSIS_DIR" "$WORK_DIR" <<'PY'
+          import csv, json, os, pathlib, re, shutil, subprocess, sys
+          from collections import defaultdict
+          from concurrent.futures import ThreadPoolExecutor
+
+          app, root, work = map(pathlib.Path, sys.argv[1:4])
+          fa = root / 'function_analysis'
+          detail_root = fa / 'function_details'
+          detail_root.mkdir(parents=True, exist_ok=True)
+
+          RULES = {
+              '导入': r'import|openDocument|fileImporter|documentPicker|loadFile|readFile|decode|导入|选择文件|读取文件',
+              '导出': r'export|saveTo|writeFile|documentExport|share|activityView|导出|分享|输出',
+              '删除': r'delete|remove|erase|trash|uninstall|删除|移除|卸载',
+              '保存': r'save|persist|store|write|update|commit|保存|存储|写入|更新',
+              '搜索': r'search|filter|query|predicate|fetchResults|搜索|筛选|查询',
+              '身份验证': r'login|logout|auth|credential|token|keychain|signIn|signOut|登录|退出登录|认证|凭据',
+              '安装/部署': r'install|installer|deploy|package|sign|provision|安装|部署|打包|签名',
+              '媒体播放': r'play|pause|resume|stop|seek|AVPlayer|audio|video|player|播放|暂停|停止|媒体',
+              '设置': r'setting|preferences|defaults|configuration|toggle|option|设置|偏好设置|开关|选项',
+              '网络请求': r'URLSession|Alamofire|AFNetworking|HTTP|request|response|downloadTask|uploadTask|fetchRemote|Network|网络请求|网络|响应|上传|下载',
+              '权限处理': r'Authorization|requestAccess|requestPermission|UsageDescription|PHPhotoLibrary|AVCapture|requestWhenInUse|requestAlways|CNContactStore|权限|授权|相册|相机|联系人',
+              '数据库/缓存': r'CoreData|NSManagedObject|SQLite|GRDB|Realm|FMDatabase|database|repository|cache|fetchRequest|数据库|缓存|记录',
+              '通知': r'UNUserNotification|notification|addObserver|NotificationCenter|pushToken|APNs|通知|推送',
+              '支付': r'SKPayment|StoreKit|purchase|transaction|receipt|Product\.purchase|Payment|支付|购买|订阅|收据',
+              '剪贴板': r'UIPasteboard|pasteboard|stringForPasteboard|copyToClipboard|clipboard|剪贴板|复制|粘贴',
+              '导航/页面': r'ViewController|Coordinator|Router|Screen|Page|pushViewController|presentViewController|Navigation|页面|导航|返回|打开页面',
+              '应用生命周期': r'applicationDidFinishLaunching|sceneDidBecomeActive|sceneWillEnterForeground|applicationWillTerminate|willResignActive|didBecomeActive|生命周期|启动初始化',
+              '列表加载/刷新': r'loadItems|reloadData|refresh|fetchNext|pagination|UITableView|UICollectionView|ListView|列表|刷新|分页|加载列表',
+              '创建/编辑': r'create|insert|newItem|edit|updateItem|saveChanges|添加|新建|创建|编辑|修改',
+              '表单校验': r'validate|validation|isValid|shouldEnable|textFieldShould|正则|校验|验证输入|必填',
+              '文件访问/预览': r'UIDocument|NSFileCoordinator|NSFileAccess|FileHandle|contentsOfFile|readData|QuickLook|QLPreview|文件访问|文件预览',
+              '上传/下载': r'upload|download|URLSessionUploadTask|URLSessionDownloadTask|resumeData|上传|下载|断点续传',
+              '加密/解密': r'CCCrypt|SecKey|CryptoKit|CommonCrypto|AES|RSA|SHA256|HMAC|encrypt|decrypt|加密|解密|摘要',
+              '生物识别': r'LAContext|evaluatePolicy|biometry|TouchID|FaceID|生物识别|面容|指纹',
+              '后台任务': r'BGTaskScheduler|beginBackgroundTask|backgroundTask|BGProcessingTask|后台任务|后台刷新',
+              '错误处理/重试': r'retry|recover|NSError|localizedDescription|errorHandler|didFail|失败|重试|错误处理',
+              '深链/URL 路由': r'openURL|continueUserActivity|URLComponents|URLScheme|universalLink|DeepLink|深链|URL 路由|通用链接',
+              '序列化/反序列化': r'JSONEncoder|JSONDecoder|Codable|PropertyListEncoder|PropertyListDecoder|NSKeyedArchiver|NSKeyedUnarchiver|serialize|deserialize|序列化|反序列化',
+              '日志/分析': r'OSLog|Logger|os_log|Analytics|trackEvent|MetricKit|Crashlytics|Sentry|埋点|日志|分析事件',
+              '网页与 WebView': r'WKWebView|UIWebView|WKNavigationDelegate|WKScriptMessageHandler|JavaScriptCore|webView|网页|浏览器',
+              '定位与地图': r'CoreLocation|CLLocationManager|CLGeocoder|MapKit|MKMapView|地理位置|定位|地图',
+              '蓝牙与外设': r'CoreBluetooth|CBCentralManager|CBPeripheral|EAAccessory|ExternalAccessory|蓝牙|外设',
+              '相机与麦克风': r'AVCapture|AVAudioSession|AVAudioRecorder|AVAudioEngine|UIImagePickerController|相机|麦克风|录音|拍摄',
+              '照片与媒体库': r'Photos|PHPhotoLibrary|PHAsset|PhotoKit|PHPicker|照片|相册|媒体库',
+              '联系人与日历': r'Contacts|CNContactStore|EventKit|EKEventStore|联系人|通讯录|日历',
+              '位置以外的传感器': r'CoreMotion|CMMotionManager|CMHeadphoneMotionManager|CMPedometer|传感器|陀螺仪|加速度计',
+              '健康数据': r'HealthKit|HKHealthStore|HKObjectQuery|HKSampleQuery|健康数据',
+              '云同步与 iCloud': r'CloudKit|CKContainer|CKDatabase|NSUbiquitousKeyValueStore|ubiquity|iCloud|云同步',
+              '推送与通知扩展': r'UNNotificationServiceExtension|UNNotificationContentExtension|UNUserNotificationCenter|通知扩展|推送扩展',
+              '小组件与 App Intents': r'WidgetKit|WidgetExtension|AppIntents|AppIntent|TimelineProvider|小组件|快捷指令',
+              '机器学习与视觉': r'CoreML|MLModel|Vision|VNRecognize|VNDetect|NaturalLanguage|NLLanguage|机器学习|图像识别',
+              'AR 与图形': r'ARKit|RealityKit|SceneKit|Metal|CAMetalLayer|MTLDevice|增强现实|渲染',
+              '应用组与共享容器': r'group\.|containerURLForSecurityApplicationGroupIdentifier|sharedContainer|App Group|共享容器',
+              '密钥链与凭据存储': r'SecItem(Add|CopyMatching|Update|Delete)|kSecClass|Keychain|keychain|凭据存储|密钥链',
+              '系统扩展与分享': r'ExtensionContext|NSExtension|ShareExtension|ActionExtension|FileProvider|BroadcastUploadExtension|扩展',
+              '并发与异步任务': r'async|await|Task\.|DispatchQueue|OperationQueue|NSOperation|Continuation|Actor|并发|异步',
+              '崩溃与诊断': r'Crashlytics|Sentry|MetricKit|MXMetricManager|NSException|SIGABRT|crash|diagnostic|崩溃|诊断',
+          }
+
+          def read_csv(path):
+              try:
+                  with path.open(encoding='utf-8-sig', newline='') as f:
+                      return list(csv.DictReader(f))
+              except OSError:
+                  return []
+
+          def write_csv(path, rows, fields):
+              path.parent.mkdir(parents=True, exist_ok=True)
+              with path.open('w', encoding='utf-8-sig', newline='') as f:
+                  w = csv.DictWriter(f, fieldnames=fields, extrasaction='ignore')
+                  w.writeheader(); w.writerows(rows)
+
+          def safe_name(value):
+              return re.sub(r'[^A-Za-z0-9._-]', '_', str(value))
+
+          def as_int(value):
+              if isinstance(value, bool): return int(value)
+              if isinstance(value, int): return value
+              if isinstance(value, str):
+                  try: return int(value, 0)
+                  except Exception:
+                      try: return int(value)
+                      except Exception: return 0
+              return 0
+
+          def hex_addr(value):
+              n = as_int(value)
+              return f'0x{n:x}' if n else ''
+
+          def prepare_thin_binary(source, arch, target):
+              """Return an architecture-specific Mach-O. Symlink thin inputs; slice only fat inputs."""
+              source = pathlib.Path(source)
+              target = pathlib.Path(target)
+              if not source.is_file():
+                  return None
+              target.parent.mkdir(parents=True, exist_ok=True)
+
+              def arches_for(path):
+                  try:
+                      proc = subprocess.run(['lipo', '-archs', str(path)], capture_output=True,
+                                            text=True, timeout=15)
+                      return proc.stdout.strip().split() if proc.returncode == 0 else []
+                  except Exception:
+                      return []
+
+              if target.is_file() and target.stat().st_size:
+                  if arches_for(target) == [arch]:
+                      return target
+                  target.unlink(missing_ok=True)
+
+              source_arches = arches_for(source)
+              if arch not in source_arches:
+                  return None
+              if len(source_arches) == 1:
+                  target.symlink_to(source.resolve())
+                  return target
+              result = subprocess.run(['lipo', '-thin', arch, str(source), '-output', str(target)],
+                                      capture_output=True, text=True, timeout=30)
+              if result.returncode == 0 and target.is_file() and target.stat().st_size:
+                  return target
+              target.unlink(missing_ok=True)
+              return None
+
+          def parse_json_output(raw):
+              raw = (raw or '').strip()
+              if not raw: return None
+              try: return json.loads(raw)
+              except Exception:
+                  for opener, closer in (('[', ']'), ('{', '}')):
+                      start, end = raw.find(opener), raw.rfind(closer)
+                      if start >= 0 and end > start:
+                          try: return json.loads(raw[start:end + 1])
+                          except Exception: pass
+              return None
+
+          def parse_json_documents(raw):
+              # radare2 may emit several JSON documents sequentially when several `*j` commands run in one process.
+              decoder = json.JSONDecoder()
+              documents = []
+              index = 0
+              while index < len(raw):
+                  if raw[index] in '[{':
+                      try:
+                          value, end = decoder.raw_decode(raw, index)
+                          documents.append(value)
+                          index = end
+                          continue
+                      except Exception:
+                          pass
+                  index += 1
+              return documents
+
+          def r2_function_bundle(binary, address, timeout=90):
+              # One targeted radare2 process per function; `af @ address` avoids repeating whole-binary `-A` analysis.
+              command = f'af @ 0x{address:x}; pdfj @ 0x{address:x}; agfj @ 0x{address:x}; afij @ 0x{address:x}; afvj @ 0x{address:x}'
+              try:
+                  proc = subprocess.run(
+                      ['r2', '-q', '-c', command, str(binary)],
+                      capture_output=True, text=True, errors='replace', timeout=timeout
+                  )
+                  docs = parse_json_documents(proc.stdout)
+                  while len(docs) < 4: docs.append(None)
+                  return docs[:4], proc.returncode, (proc.stderr or '')[-4000:]
+              except subprocess.TimeoutExpired:
+                  return [None, None, None, None], 124, 'radare2 multi-command analysis timed out'
+              except Exception as exc:
+                  return [None, None, None, None], 1, str(exc)
+
+          def extract_ops(value):
+              if isinstance(value, dict):
+                  ops = value.get('ops') or value.get('instructions') or []
+                  return ops if isinstance(ops, list) else []
+              if isinstance(value, list): return value
+              return []
+
+          def op_text(op):
+              if not isinstance(op, dict): return str(op)
+              return str(op.get('disasm') or op.get('opcode') or op.get('mnemonic') or '')
+
+          def address_text(value):
+              raw = value.get('offset', '') if isinstance(value, dict) else value
+              return hex_addr(raw) or str(raw)
+
+          function_rows = read_csv(fa / 'function_index.csv')
+          function_lookup = {}
+          for row in function_rows:
+              bkey = safe_name(row.get('binary',''))
+              akey = safe_name(row.get('arch',''))
+              addr = hex_addr(row.get('address',''))
+              if addr:
+                  function_lookup[(bkey, akey, addr)] = row
+
+          detail_limit = int(os.environ.get('MAX_FUNCTION_DETAILS', '0'))
+          selected_rows = []
+          for index_path in sorted(fa.glob('*/*/decompiled_function_index.csv')):
+              binary_key = index_path.parent.parent.name
+              arch_key = index_path.parent.name
+              for row in read_csv(index_path):
+                  row['_binary_key'] = binary_key
+                  row['_arch_key'] = arch_key
+                  row['_index_dir'] = str(index_path.parent)
+                  selected_rows.append(row)
+          if detail_limit > 0:
+              selected_rows = selected_rows[:detail_limit]
+
+          # Prepare one thin slice + function address per selected entry, then run independent radare2 analyses concurrently.
+          prepared_rows = []
+          detail_errors = []
+          for selected in selected_rows:
+              binary_key = selected['_binary_key']
+              arch_key = selected['_arch_key']
+              binary_rel = selected.get('binary','')
+              source_binary = app / binary_rel
+              thin_path = work / 'thin_macho' / binary_key / arch_key
+              thin = prepare_thin_binary(source_binary, selected.get('arch', arch_key), thin_path)
+              if thin is None:
+                  detail_errors.append({
+                      'binary': binary_rel, 'arch': selected.get('arch', arch_key),
+                      'address': selected.get('address', ''), 'pdfj_exit_code': 1,
+                      'stderr': '无法准备对应架构的 Mach-O：源文件架构列表与目标架构不匹配，或 LLVM lipo 切片失败。'
+                  })
+                  continue
+              address = selected.get('address','')
+              addr_int = as_int(address)
+              if not addr_int:
+                  continue
+              prepared_rows.append((selected, binary_key, arch_key, binary_rel, thin, addr_int))
+
+          def choose_detail_workers():
+              configured = int(os.environ.get('MAX_PARALLEL_FUNCTION_DETAILS', '0') or 0)
+              if configured > 0:
+                  return max(1, configured)
+              available_gb = 1
+              try:
+                  with open('/proc/meminfo', encoding='ascii') as stream:
+                      for line in stream:
+                          if line.startswith('MemAvailable:'):
+                              available_gb = max(1, int(line.split()[1]) // (1024 * 1024))
+                              break
+              except Exception:
+                  available_gb = max(1, (os.cpu_count() or 2) // 2)
+              try:
+                  limit_text = open('/sys/fs/cgroup/memory.max', encoding='ascii').read().strip()
+                  current_text = open('/sys/fs/cgroup/memory.current', encoding='ascii').read().strip()
+                  if limit_text != 'max':
+                      available_gb = min(available_gb, max(1, (int(limit_text) - int(current_text)) // (1024 ** 3)))
+              except Exception:
+                  pass
+              cpu_count = os.cpu_count() or 1
+              try:
+                  quota, period = open('/sys/fs/cgroup/cpu.max', encoding='ascii').read().split()[:2]
+                  if quota != 'max':
+                      cpu_count = min(cpu_count, max(1, (int(quota) + int(period) - 1) // int(period)))
+              except Exception:
+                  pass
+              # Targeted `af` analysis is lighter; budget about 2 GiB per concurrent process.
+              return max(1, min(cpu_count, available_gb // 2))
+
+          detail_workers = choose_detail_workers()
+          detail_results = {}
+          detail_batch_size = max(1, detail_workers * 2)
+          with ThreadPoolExecutor(max_workers=detail_workers) as detail_pool:
+              for batch_start in range(0, len(prepared_rows), detail_batch_size):
+                  batch = prepared_rows[batch_start:batch_start + detail_batch_size]
+                  outputs = list(detail_pool.map(lambda item: r2_function_bundle(item[4], item[5]), batch))
+                  for item, result in zip(batch, outputs):
+                      detail_results[id(item[0])] = (item, result)
+          print(f'[parallel] function-detail workers={detail_workers}; functions queued={len(prepared_rows)}')
+
+          # Pass 1: merge parallel results in original order to build deterministic call-graph edges.
+          cached = {}
+          edges, incoming, outgoing = [], defaultdict(list), defaultdict(list)
+          for selected in selected_rows:
+              result_entry = detail_results.get(id(selected))
+              if result_entry is None:
+                  continue
+              prepared, result = result_entry
+              _, binary_key, arch_key, binary_rel, thin, addr_int = prepared
+              address = selected.get('address','')
+              docs, pdf_rc, pdf_err = result
+              pdf, cfg, function_meta, variable_meta = docs
+              ops = extract_ops(pdf)
+              cfg_nodes = []
+              cfg_edges = []
+              cfg_items = cfg if isinstance(cfg, list) else ([cfg] if isinstance(cfg, dict) else [])
+              for cfg_item in cfg_items:
+                  if isinstance(cfg_item, dict):
+                      cfg_nodes.extend(cfg_item.get('blocks', []) if isinstance(cfg_item.get('blocks', []), list) else [])
+                      cfg_edges.extend(cfg_item.get('edges', []) if isinstance(cfg_item.get('edges', []), list) else [])
+              meta_items = function_meta if isinstance(function_meta, list) else ([function_meta] if isinstance(function_meta, dict) else [])
+              var_items = variable_meta if isinstance(variable_meta, list) else ([variable_meta] if isinstance(variable_meta, dict) else [])
+              calls, branches, returns, loads, stores = [], [], [], [], []
+              for op in ops:
+                  if not isinstance(op, dict): continue
+                  text = op_text(op)
+                  typ = str(op.get('type','')).upper()
+                  mnemonic = str(op.get('mnemonic','')).lower()
+                  item = {
+                      'address': address_text(op), 'type': typ, 'text': text,
+                      'jump': op.get('jump'), 'fail': op.get('fail')
+                  }
+                  if 'CALL' in typ or mnemonic in {'bl','blr','call','callq'} or re.search(r'\b(bl|blr|callq?)\b', text, re.I):
+                      calls.append(item)
+                  if 'JMP' in typ or 'CJMP' in typ or mnemonic.startswith(('b.','cbz','cbnz','tbz','tbnz')) or mnemonic in {'b','jmp','jz','jnz','je','jne'}:
+                      branches.append(item)
+                  if 'RET' in typ or mnemonic in {'ret','retq'}:
+                      returns.append(item)
+                  if mnemonic.startswith(('ldr','ldp','ldrb','ldrh','ldrsw','ldur','adrp','adr')):
+                      loads.append(item)
+                  if mnemonic.startswith(('str','stp','strb','strh','stur')):
+                      stores.append(item)
+
+              key = (binary_key, arch_key, hex_addr(address))
+              resolved_callees = []
+              external_calls = []
+              for call in calls:
+                  target_addr = hex_addr(call.get('jump'))
+                  callee = function_lookup.get((binary_key, arch_key, target_addr)) if target_addr else None
+                  if callee:
+                      edge = {
+                          'binary': binary_rel, 'arch': arch_key,
+                          'caller_address': hex_addr(address), 'caller': selected.get('name',''),
+                          'callee_address': target_addr, 'callee': callee.get('name',''),
+                          'call_site': call['address'], 'evidence': 'radare2 pdfj direct call instruction'
+                      }
+                      edges.append(edge)
+                      outgoing[key].append(edge)
+                      incoming[(binary_key, arch_key, target_addr)].append(edge)
+                      resolved_callees.append(f"{target_addr} {callee.get('name','')}")
+                  else:
+                      # 外部符号/间接调用保留指令文本；不伪称已解析到 App 内部函数。
+                      external_calls.append(f"{call['address']} {call['text']}")
+
+              cached[key] = {
+                  'ops': ops, 'calls': calls, 'branches': branches, 'returns': returns,
+                  'loads': loads, 'stores': stores, 'pdf_rc': pdf_rc, 'pdf_err': pdf_err,
+                  'cfg': cfg, 'cfg_nodes': cfg_nodes, 'cfg_edges': cfg_edges,
+                  'function_meta': function_meta, 'variable_meta': variable_meta,
+                  'resolved_callees': list(dict.fromkeys(resolved_callees)),
+                  'external_calls': list(dict.fromkeys(external_calls)),
+                  'selected': selected, 'binary_rel': binary_rel
+              }
+              if pdf_rc != 0 or not ops:
+                  detail_errors.append({'binary':binary_rel,'arch':arch_key,'address':hex_addr(address),
+                                        'pdfj_exit_code':pdf_rc,'stderr':pdf_err})
+
+          # Pass 2: write dossiers only after the complete direct-call graph is known.
+          detail_rows, feature_rows = [], []
+          for key, data in cached.items():
+              selected = data['selected']
+              binary_key, arch_key, address = key
+              binary_rel = data['binary_rel']
+              base = function_lookup.get(key, {})
+              callers = incoming.get(key, [])
+              callees = outgoing.get(key, [])
+              pdc_file = pathlib.Path(selected['_index_dir']) / (selected.get('pseudocode_file') or '')
+              pdc_text = pdc_file.read_text(encoding='utf-8', errors='replace') if pdc_file.is_file() else ''
+              pdc_match = re.search(r'## Approximate decompiler output\s*```text\s*(.*?)\s*```', pdc_text, re.S)
+              pdc_body = pdc_match.group(1).strip() if pdc_match else '[未找到已有 pdc 输出]'
+              direct_targets = '; '.join(data['resolved_callees'])
+              call_text = '; '.join(x['text'] for x in data['calls'])
+              string_refs = base.get('string_refs','')
+              feature_evidence = {
+                  'function-name': selected.get('name',''),
+                  'resolved-callee-symbols': direct_targets,
+                  'referenced-strings': string_refs,
+                  'call-instruction-text': call_text,
+                  'pdc-body': pdc_body
+              }
+              categories = [label for label, pattern in RULES.items()
+                            if any(text and re.search(pattern, text, re.I) for text in feature_evidence.values())]
+              rel_dir = pathlib.Path(binary_key) / arch_key
+              detail_path = detail_root / rel_dir / f'{as_int(address):x}.md'
+              detail_path.parent.mkdir(parents=True, exist_ok=True)
+              structured_dir = root / 'cfg_analysis' / rel_dir
+              structured_dir.mkdir(parents=True, exist_ok=True)
+              cfg_json_path = structured_dir / f'{as_int(address):x}.cfg.json'
+              function_json_path = structured_dir / f'{as_int(address):x}.function.json'
+              variables_json_path = structured_dir / f'{as_int(address):x}.variables.json'
+              cfg_json_path.write_text(json.dumps(data['cfg'], ensure_ascii=False, indent=2, default=str), encoding='utf-8')
+              function_json_path.write_text(json.dumps(data['function_meta'], ensure_ascii=False, indent=2, default=str), encoding='utf-8')
+              variables_json_path.write_text(json.dumps(data['variable_meta'], ensure_ascii=False, indent=2, default=str), encoding='utf-8')
+
+              lines = [
+                  f"# {selected.get('name','unknown function')}", '',
+                  f"- Binary: `{binary_rel}`", f"- Architecture: `{arch_key}`",
+                  f"- Address: `{address}`", f"- Function size: `{base.get('size', selected.get('size',''))}` bytes",
+                  f"- Basic blocks / instructions: `{base.get('basic_blocks','')}` / `{selected.get('instructions','')}`",
+                  f"- Signature: `{base.get('signature','') or 'not recovered'}`",
+                  f"- Calling convention: `{base.get('calling_convention','') or 'not recovered'}`", '',
+                  '## Caller / callee evidence (direct calls decoded from `pdfj`)', '',
+                  f"- Resolved incoming direct calls: {len(callers)}",
+                  f"- Resolved outgoing direct calls: {len(callees)}", '',
+                  '### Callers', ''
+              ]
+              lines += [f"- `{x['caller']}` at `{x['caller_address']}`, callsite `{x['call_site']}`" for x in callers] or ['- No caller found among selected functions.']
+              lines += ['', '### Callees', '']
+              lines += [f"- `{x['callee']}` at `{x['callee_address']}`, callsite `{x['call_site']}`" for x in callees] or ['- No direct App-internal callee resolved.']
+              lines += ['', '## Control-flow facts extracted from `pdfj`', '',
+                        f"- Call instructions: {len(data['calls'])}",
+                        f"- Branch instructions: {len(data['branches'])}",
+                        f"- Return instructions: {len(data['returns'])}",
+                        f"- Load/address-generation instructions: {len(data['loads'])}",
+                        f"- Store instructions: {len(data['stores'])}",
+                        f"- CFG basic blocks: {len(data['cfg_nodes'])}",
+                        f"- CFG edges: {len(data['cfg_edges'])}",
+                        f"- Local-variable metadata entries: {len(data['variable_meta']) if isinstance(data['variable_meta'], (list,dict)) else 0}",
+                        f"- `pdfj` / CFG / function metadata exit code: {data['pdf_rc']}",
+                        f"- CFG JSON: `{cfg_json_path.relative_to(root)}`",
+                        f"- Function metadata JSON: `{function_json_path.relative_to(root)}`",
+                        f"- Variable metadata JSON: `{variables_json_path.relative_to(root)}`", '']
+              lines += ['### Branch sites', '']
+              lines += [f"- `{x['address']}`: `{x['text']}` -> jump `{hex_addr(x['jump']) or x['jump']}` / fall-through `{hex_addr(x['fail']) or x['fail']}`" for x in data['branches']] or ['- No branch instruction decoded.']
+              lines += ['', '### Call sites', '']
+              lines += [f"- `{x['address']}`: `{x['text']}` -> target `{hex_addr(x['jump']) or 'indirect/unresolved'}`" for x in data['calls']] or ['- No call instruction decoded.']
+              lines += ['', '### Unresolved/external calls', '']
+              lines += [f'- `{x}`' for x in data['external_calls']] or ['- No unresolved call text captured.']
+              lines += ['', '### Memory access instructions', '']
+              lines += [f"- LOAD `{x['address']}`: `{x['text']}`" for x in data['loads'][:100]]
+              lines += [f"- STORE `{x['address']}`: `{x['text']}`" for x in data['stores'][:100]]
+              if not data['loads'] and not data['stores']:
+                  lines.append('- No load/store instruction decoded.')
+              lines += ['', '## radare2 approximate pseudocode', '', '```text', pdc_body[:18000], '```', '',
+                        '## Full function disassembly', '', '```text']
+              lines += [f"{address_text(x)}: {op_text(x)}" for x in data['ops'][:600]]
+              lines += ['```', '', '## Static data evidence', '',
+                        f"- Direct App-internal call targets: `{direct_targets or 'none resolved'}`",
+                        f"- Referenced strings: `{string_refs or 'none resolved'}`", '',
+                        '> 直接调用目标来自指令中的 call/jump 地址；间接调用和外部符号可能无法静态解析。',
+                        '> 分支列表表示静态控制流，不代表一次具体运行已经执行这些分支。', '']
+              detail_path.write_text('\n'.join(lines), encoding='utf-8')
+
+              detail_rows.append({
+                  'binary': binary_rel, 'arch': arch_key, 'address': address,
+                  'name': selected.get('name',''), 'size': base.get('size', selected.get('size','')),
+                  'instructions': selected.get('instructions',''), 'call_count': len(data['calls']),
+                  'branch_count': len(data['branches']), 'return_count': len(data['returns']),
+                  'cfg_block_count': len(data['cfg_nodes']), 'cfg_edge_count': len(data['cfg_edges']),
+                  'variable_metadata_count': len(data['variable_meta']) if isinstance(data['variable_meta'], (list,dict)) else 0,
+                  'load_count': len(data['loads']), 'store_count': len(data['stores']),
+                  'incoming_direct_calls': len(callers), 'outgoing_direct_calls': len(callees),
+                  'categories': ';'.join(categories), 'direct_call_targets': direct_targets,
+                  'detail_file': str(detail_path.relative_to(fa))
+              })
+              for feature in categories:
+                  source_list = [label for label, text in feature_evidence.items()
+                                 if text and re.search(RULES[feature], text, re.I)]
+                  feature_rows.append({
+                      'feature': feature, 'binary': binary_rel, 'arch': arch_key,
+                      'function': selected.get('name',''), 'address': address,
+                      'evidence_sources': ';'.join(source_list),
+                      'direct_call_targets': direct_targets, 'referenced_strings': string_refs,
+                      'pseudocode_file': str(pdc_file.relative_to(fa)) if pdc_file.is_file() else '',
+                      'detail_file': str(detail_path.relative_to(fa))
+                  })
+
+          write_csv(fa / 'callgraph_edges.csv', edges,
+                    ['binary','arch','caller_address','caller','callee_address','callee','call_site','evidence'])
+          write_csv(fa / 'function_detail_index.csv', detail_rows,
+                    ['binary','arch','address','name','size','instructions','call_count','branch_count','return_count',
+                     'cfg_block_count','cfg_edge_count','variable_metadata_count','load_count','store_count','incoming_direct_calls','outgoing_direct_calls','categories',
+                     'direct_call_targets','detail_file'])
+          write_csv(fa / 'feature_function_map.csv', feature_rows,
+                    ['feature','binary','arch','function','address','evidence_sources','direct_call_targets',
+                     'referenced_strings','pseudocode_file','detail_file'])
+          write_csv(fa / 'pdfj_failures.csv', detail_errors,
+                    ['binary','arch','address','pdfj_exit_code','stderr'])
+
+          grouped = defaultdict(list)
+          for row in feature_rows: grouped[row['feature']].append(row)
+          dossier = [
+              '# Feature-by-feature implementation dossiers', '',
+              '> 每个功能都尽可能关联真实函数地址、直接调用目标、字符串引用、反编译伪代码和指令级控制流。',
+              '> `pdc` 是近似反编译；功能分类来自函数名、直接被调用符号、字符串、调用指令和伪代码匹配。',
+              '> 没有足够证据时明确标注，不用通用模板伪造实现。', '',
+              '## Coverage', '',
+              f'- Function detail files: {len(detail_rows)} (global detail limit: {("unlimited" if detail_limit == 0 else detail_limit)})',
+              f'- Function-detail parallel workers: {detail_workers}',
+              f'- Direct call graph edges: {len(edges)}',
+              f'- CFG blocks: {sum(x["cfg_block_count"] for x in detail_rows)}',
+              f'- CFG edges: {sum(x["cfg_edge_count"] for x in detail_rows)}',
+              f'- Feature-to-function associations: {len(feature_rows)}',
+              f'- `pdfj` failures / empty outputs: {len(detail_errors)}',
+              '- Function detail index: `function_analysis/function_detail_index.csv`',
+              '- Direct call graph: `function_analysis/callgraph_edges.csv`',
+              '- Feature/function evidence map: `function_analysis/feature_function_map.csv`',
+              '- CFG JSON / function metadata / local variables: `cfg_analysis/`',
+              '- CFG block/edge totals are static graph data, not observed runtime paths.',
+              '- Disassembly failures: `function_analysis/pdfj_failures.csv`', ''
+          ]
+          coverage_rows = []
+          for feature, pattern in RULES.items():
+              rows = grouped.get(feature, [])
+              unique_functions = {(r['binary'], r['arch'], r['address']) for r in rows}
+              coverage_rows.append({'feature':feature,'function_count':len(unique_functions),
+                                    'status':'evidence_found' if unique_functions else 'no_static_function_match'})
+              dossier += [f'## {feature}', '']
+              if not rows:
+                  dossier += ['**未发现可直接关联的已反编译函数。**',
+                              '可能原因：该功能不存在、符号被剥离、实现位于未扫描组件/服务端，或静态特征不足。', '']
+                  continue
+              dossier += [f'- Associated function records: {len(unique_functions)}', '']
+              seen = set()
+              for row in rows:
+                  key = (row['binary'], row['arch'], row['address'])
+                  if key in seen: continue
+                  seen.add(key)
+                  dossier += [
+                      f"### `{row['function']}` — `{row['address']}`", '',
+                      f"- Binary / architecture: `{row['binary']}` / `{row['arch']}`",
+                      f"- Evidence sources for this category: `{row['evidence_sources'] or 'not resolved'}`",
+                      f"- Direct call targets: `{row['direct_call_targets'] or 'none resolved'}`",
+                      f"- Referenced strings: `{row['referenced_strings'] or 'none resolved'}`",
+                      f"- Function pseudocode file: `{row['pseudocode_file'] or 'not available'}`",
+                      f"- Detailed control-flow dossier: `{row['detail_file']}`", ''
+                  ]
+                  detail_content_path = fa / row['detail_file']
+                  detail_content = detail_content_path.read_text(encoding='utf-8', errors='replace') if detail_content_path.is_file() else ''
+                  pseudo_match = re.search(r'## radare2 approximate pseudocode\s*```text\s*(.*?)\s*```', detail_content, re.S)
+                  pseudo_excerpt = pseudo_match.group(1).strip()[:3600] if pseudo_match else '[该函数没有可展示的 pdc 输出]'
+                  dossier += ['#### 该函数的近似伪代码', '', '```text', pseudo_excerpt, '```', '',
+                              '**控制流细节：** 查看单函数档案中的调用者/被调用者、分支目标、调用点以及 LOAD/STORE 指令。', '']
+          dossier += [
+              '## 如何把功能链还原到可复现程度', '',
+              '1. 从 Frida `control_action` 记录取得 selector、target class 和原生调用栈。',
+              '2. 用调用栈中的符号定位 `function_index.csv` 和对应架构函数地址。',
+              '3. 查看单函数档案，逐条核对条件分支、直接调用点、字符串和内存读写指令。',
+              '4. 沿 `callgraph_edges.csv` 向下追踪被调用函数，沿反向边追踪调用者。',
+              '5. 对 Swift async/await、闭包、协议见证表、动态派发和间接调用，结合运行时事件确认。', '',
+              '## 静态分析边界', '',
+              '- 调用图仅包含 `pdfj` 中能解析到地址的直接调用；`blr` 等间接调用可能无法确定目标。',
+              '- 函数参数、返回值和局部变量名可能因优化/符号剥离而无法恢复。',
+              '- 静态分支只说明可能路径，不能证明某路径在运行时被执行。',
+              '- 未包含在客户端 IPA 中的服务端逻辑无法从 IPA 推出。', ''
+          ]
+          (fa / 'FEATURE_IMPLEMENTATION_DOSSIERS.md').write_text('\n'.join(dossier), encoding='utf-8')
+          write_csv(fa / 'feature_coverage.csv', coverage_rows, ['feature','function_count','status'])
+          print(f'Function details: {len(detail_rows)}; direct call graph edges: {len(edges)}; feature links: {len(feature_rows)}')
+          PY
+
+      - name: Correlate binary strings, URL literals and secret-like indicators
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$PYTHON" - "$ANALYSIS_DIR" <<'PY'
+          import csv, json, pathlib, re, sys
+          from urllib.parse import urlsplit
+
+          root=pathlib.Path(sys.argv[1])
+          fa=root/'function_analysis'
+          source=fa/'string_index.csv'
+          out=root/'string_analysis'
+          out.mkdir(parents=True,exist_ok=True)
+          rows=[]
+          if source.is_file():
+              with source.open(encoding='utf-8-sig',newline='') as f: rows=list(csv.DictReader(f))
+
+          secret_patterns=[
+              ('private_key_material',re.compile(r'-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----',re.I)),
+              ('jwt_like_value',re.compile(r'\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b')),
+              ('bearer_credential',re.compile(r'\bBearer\s+[A-Za-z0-9._~+/=-]{12,}',re.I)),
+              ('aws_access_key_id',re.compile(r'\bAKIA[0-9A-Z]{16}\b')),
+              ('generic_api_key_assignment',re.compile(r'(?i)(?:api[_-]?key|access[_-]?token|client[_-]?secret|password)\s*[:=]\s*[\"\']?([A-Za-z0-9_./+=-]{16,})')),
+              ('github_token_like',re.compile(r'\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{30,})\b'))
+          ]
+          url_re=re.compile(r'https?://[^\s\"\'<>\\\\)]+',re.I)
+          indicator_rows=[]
+          secret_rows=[]
+          for row in rows:
+              value=row.get('string','')
+              for category,pattern in secret_patterns:
+                  if pattern.search(value):
+                      secret_rows.append({'binary':row.get('binary',''),'arch':row.get('arch',''),
+                                          'address':row.get('address',''),'indicator':category,
+                                          'action':'manual review; raw value intentionally omitted'})
+              for match in url_re.findall(value):
+                  candidate=match.rstrip('.,;)]}')
+                  try:
+                      parsed=urlsplit(candidate)
+                      if not parsed.scheme or not parsed.hostname: continue
+                      path=parsed.path or '/'
+                      path='/'.join('<redacted>' if len(seg)>48 or re.fullmatch(r'[A-Fa-f0-9_-]{28,}',seg) else seg for seg in path.split('/'))
+                      indicator_rows.append({'binary':row.get('binary',''),'arch':row.get('arch',''),
+                                             'address':row.get('address',''),'scheme':parsed.scheme.lower(),
+                                             'host':parsed.hostname.lower(),'path':path,
+                                             'query_or_fragment_present':bool(parsed.query or parsed.fragment),
+                                             'userinfo_present':bool(parsed.username or parsed.password)})
+                  except Exception: pass
+
+          def write_csv(path,data,fields):
+              with path.open('w',encoding='utf-8-sig',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames=fields,extrasaction='ignore'); w.writeheader(); w.writerows(data)
+          write_csv(out/'sanitized_url_literals.csv',indicator_rows,
+                    ['binary','arch','address','scheme','host','path','query_or_fragment_present','userinfo_present'])
+          write_csv(out/'secret_like_indicators.csv',secret_rows,
+                    ['binary','arch','address','indicator','action'])
+
+          # API / security family index: count references without copying candidate values.
+          families={
+              'networking':r'URLSession|NSURLSession|CFNetwork|NWConnection|Network.framework|Alamofire|AFNetworking|URLRequest|HTTP',
+              'keychain':r'SecItem(Add|CopyMatching|Update|Delete)|kSecClass|Keychain',
+              'cryptography':r'CryptoKit|CommonCrypto|CCCrypt|SecKey|CC_SHA|HMAC|AES|RSA|SHA256',
+              'tls_and_trust':r'SecTrust|SecPolicy|NSURLAuthenticationMethodServerTrust|TrustKit|pinning|TLS|SSL',
+              'web_content':r'WKWebView|WKScriptMessageHandler|JavaScriptCore|WebKit',
+              'database':r'SQLite|sqlite3_|CoreData|NSPersistent|Realm|GRDB',
+              'telemetry':r'OSLog|MetricKit|Crashlytics|Sentry|Analytics|Telemetry'
+          }
+          counts=[]
+          for family,pattern in families.items():
+              hits=[r for r in rows if re.search(pattern,r.get('string',''),re.I)]
+              counts.append({'family':family,'matching_string_count':len(hits),
+                             'binary_count':len({x.get('binary','') for x in hits})})
+          with (out/'api_family_summary.json').open('w',encoding='utf-8') as f:
+              json.dump({'url_literal_count':len(indicator_rows),'secret_like_indicator_count':len(secret_rows),
+                         'api_families':counts,
+                         'note':'Only sanitized URL components and indicator counts are emitted. Query strings, fragments, userinfo, and secret candidate values are not written.'},f,ensure_ascii=False,indent=2)
+          print(f'URL literals: {len(indicator_rows)}; secret-like indicators (values redacted): {len(secret_rows)}')
+          PY
+
+      - name: Generate runtime UI inspector and capture instructions
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$ANALYSIS_DIR/runtime_ui"
+          cat > "$ANALYSIS_DIR/runtime_ui/frida_ui_inspector.js" <<'JS'
+          // Runtime UI inspector for an app/device you own or are authorized to test.
+          // Run with Frida attached to the app process. It logs visible view hierarchy,
+          // view-controller appearances, UIControl actions, and navigation transitions.
+          'use strict';
+
+          if (!ObjC.available) {
+            console.log('[!] Objective-C runtime is unavailable in this process.');
+          } else {
+            function safeString(value) {
+              try {
+                if (value === null || value === undefined) return '';
+                return value.toString();
+              } catch (_) { return ''; }
+            }
+
+            function valueOf(obj, selector) {
+              try {
+                if (!obj || obj.isNull()) return '';
+                var result = obj[selector]();
+                return safeString(result);
+              } catch (_) { return ''; }
+            }
+
+            function rectOf(view) {
+              try {
+                var r = view.frame();
+                return {
+                  x: Number(r.origin.x), y: Number(r.origin.y),
+                  width: Number(r.size.width), height: Number(r.size.height)
+                };
+              } catch (_) { return null; }
+            }
+
+            function viewNode(view, depth) {
+              if (depth > 24) return null;
+              var node = {
+                class: view.$className || 'UnknownView',
+                frame: rectOf(view),
+                hidden: false,
+                alpha: null,
+                accessibilityIdentifier: valueOf(view, 'accessibilityIdentifier'),
+                accessibilityLabel: valueOf(view, 'accessibilityLabel'),
+                accessibilityHint: valueOf(view, 'accessibilityHint'),
+                accessibilityValue: valueOf(view, 'accessibilityValue'),
+                accessibilityTraits: safeString((function () { try { return view.accessibilityTraits(); } catch (_) { return ''; } })()),
+                userInteractionEnabled: false,
+                tag: null,
+                controlValue: null,
+                text: '',
+                children: []
+              };
+              try { node.hidden = !!view.isHidden(); } catch (_) {}
+              try { node.alpha = Number(view.alpha()); } catch (_) {}
+              try { node.userInteractionEnabled = !!view.isUserInteractionEnabled(); } catch (_) {}
+              try { node.tag = Number(view.tag()); } catch (_) {}
+
+              var cls = node.class;
+              try {
+                if (cls.indexOf('UILabel') !== -1 || cls.indexOf('UITextField') !== -1 || cls.indexOf('UITextView') !== -1) {
+                  node.text = valueOf(view, 'text');
+                } else if (cls.indexOf('UIButton') !== -1) {
+                  node.text = valueOf(view, 'currentTitle');
+                } else if (cls.indexOf('UISwitch') !== -1) {
+                  node.controlValue = !!view.isOn();
+                } else if (cls.indexOf('UISlider') !== -1 || cls.indexOf('UIStepper') !== -1) {
+                  node.controlValue = Number(view.value());
+                } else if (cls.indexOf('UISegmentedControl') !== -1) {
+                  node.controlValue = Number(view.selectedSegmentIndex());
+                }
+              } catch (_) {}
+
+              try {
+                var subviews = view.subviews();
+                var count = Math.min(Number(subviews.count()), 500);
+                for (var i = 0; i < count; i++) {
+                  var child = subviews.objectAtIndex_(i);
+                  var childNode = viewNode(child, depth + 1);
+                  if (childNode) node.children.push(childNode);
+                }
+              } catch (_) {}
+              return node;
+            }
+
+            function dumpWindows(reason) {
+              try {
+                var app = ObjC.classes.UIApplication.sharedApplication();
+                var windows = app.windows();
+                var count = Math.min(Number(windows.count()), 30);
+                for (var i = 0; i < count; i++) {
+                  var window = windows.objectAtIndex_(i);
+                  var rootVC = null;
+                  try { rootVC = window.rootViewController(); } catch (_) {}
+                  var controllerName = rootVC ? rootVC.$className : '';
+                  var rootView = null;
+                  try { rootView = rootVC ? rootVC.view() : window; } catch (_) { rootView = window; }
+                  var payload = {
+                    type: 'ui_hierarchy', reason: reason, windowIndex: i,
+                    rootViewController: controllerName,
+                    hierarchy: viewNode(rootView, 0)
+                  };
+                  send(payload);
+                }
+              } catch (e) {
+                console.log('[!] UI hierarchy collection failed: ' + e);
+              }
+            }
+
+            function hookMethod(className, selector, callbacks) {
+              try {
+                var method = ObjC.classes[className][selector];
+                if (!method || !method.implementation) return;
+                Interceptor.attach(method.implementation, callbacks);
+                console.log('[+] Hooked ' + className + ' ' + selector);
+              } catch (e) {
+                console.log('[i] Cannot hook ' + className + ' ' + selector + ': ' + e);
+              }
+            }
+
+            hookMethod('UIViewController', '- viewDidAppear:', {
+              onEnter: function (args) {
+                try {
+                  var vc = new ObjC.Object(args[0]);
+                  send({ type: 'screen_appeared', viewController: vc.$className });
+                } catch (_) {}
+              },
+              onLeave: function (_) { dumpWindows('viewDidAppear'); }
+            });
+
+            hookMethod('UIControl', '- sendAction:to:forEvent:', {
+              onEnter: function (args) {
+                try {
+                  var selector = ObjC.selectorAsString(args[2]);
+                  var target = args[3].isNull() ? null : new ObjC.Object(args[3]);
+                  var sender = args[4].isNull() ? null : new ObjC.Object(args[4]);
+                  send({
+                    type: 'control_action', selector: selector,
+                    targetClass: target ? target.$className : '',
+                    senderClass: sender ? sender.$className : '',
+                    senderLabel: sender ? valueOf(sender, 'accessibilityLabel') : '',
+                    senderIdentifier: sender ? valueOf(sender, 'accessibilityIdentifier') : '',
+                    senderTitle: sender ? valueOf(sender, 'currentTitle') : '',
+                    callStack: Thread.backtrace(this.context, Backtracer.ACCURATE)
+                      .slice(0, 18).map(DebugSymbol.fromAddress).map(function (x) { return x.toString(); })
+                  });
+                } catch (e) { console.log('[i] Action decode failed: ' + e); }
+              }
+            });
+
+            // SwiftUI/自定义手势不一定经过 UIButton；记录手势状态变化作为补充线索。
+            hookMethod('UIGestureRecognizer', '- setState:', {
+              onEnter: function (args) {
+                try {
+                  var recognizer = new ObjC.Object(args[0]);
+                  send({
+                    type: 'gesture_state', recognizerClass: recognizer.$className,
+                    state: args[2].toInt32(),
+                    viewClass: (function () {
+                      try { var v = recognizer.view(); return v ? v.$className : ''; }
+                      catch (_) { return ''; }
+                    })(),
+                    callStack: Thread.backtrace(this.context, Backtracer.ACCURATE)
+                      .slice(0, 12).map(DebugSymbol.fromAddress).map(function (x) { return x.toString(); })
+                  });
+                } catch (_) {}
+              }
+            });
+
+            hookMethod('UINavigationController', '- pushViewController:animated:', {
+              onEnter: function (args) {
+                try {
+                  var nextVC = new ObjC.Object(args[2]);
+                  send({ type: 'navigation_push', viewController: nextVC.$className });
+                } catch (_) {}
+              }
+            });
+
+            hookMethod('UIViewController', '- presentViewController:animated:completion:', {
+              onEnter: function (args) {
+                try {
+                  var nextVC = new ObjC.Object(args[2]);
+                  send({ type: 'navigation_present', viewController: nextVC.$className });
+                } catch (_) {}
+              }
+            });
+
+            hookMethod('UIViewController', '- dismissViewControllerAnimated:completion:', {
+              onEnter: function (args) {
+                try {
+                  var vc = new ObjC.Object(args[0]);
+                  send({ type: 'navigation_dismiss', viewController: vc.$className });
+                } catch (_) {}
+              }
+            });
+
+            hookMethod('UINavigationController', '- popViewControllerAnimated:', {
+              onEnter: function (args) {
+                try {
+                  var nav = new ObjC.Object(args[0]);
+                  var top = nav.topViewController();
+                  send({ type: 'navigation_pop', fromViewController: top ? top.$className : '' });
+                } catch (_) {}
+              }
+            });
+
+            hookMethod('UITabBarController', '- setSelectedIndex:', {
+              onEnter: function (args) {
+                try {
+                  var tab = new ObjC.Object(args[0]);
+                  var index = args[2].toInt32();
+                  var controllers = tab.viewControllers();
+                  var target = (controllers && index >= 0 && index < Number(controllers.count()))
+                    ? controllers.objectAtIndex_(index) : null;
+                  send({ type: 'tab_selected', selectedIndex: index,
+                         viewController: target ? target.$className : '' });
+                } catch (_) {}
+              }
+            });
+
+            hookMethod('UIPageViewController', '- setViewControllers:direction:animated:completion:', {
+              onEnter: function (args) {
+                try {
+                  var controllers = new ObjC.Object(args[2]);
+                  var first = Number(controllers.count()) > 0 ? controllers.objectAtIndex_(0) : null;
+                  send({ type: 'page_transition', viewController: first ? first.$className : '' });
+                } catch (_) {}
+              }
+            });
+
+            console.log('[*] Initial UI snapshot');
+            dumpWindows('initial');
+            console.log('[+] Runtime UI inspector ready. Interact with the app to collect events.');
+          }
+          JS
+
+          cat > "$ANALYSIS_DIR/runtime_ui/README_RUNTIME_CAPTURE.md" <<'MD'
+          # Runtime UI capture (manual device session)
+
+          This GitHub workflow performs static analysis only. The GitHub-hosted Ubuntu runner
+          cannot automatically interact with your personal iPhone, so it cannot truthfully
+          produce real page screenshots or a complete interaction flow by itself.
+
+          `frida_ui_inspector.js` is generated for a separate, authorized runtime session.
+          It reports:
+
+          - visible UIKit view hierarchy, including class, frame, text and accessibility labels/identifiers;
+          - ViewController appearance events;
+          - UIControl action selector, target class, sender details and native call stack;
+          - UIGestureRecognizer state changes and call stack (supplementary for SwiftUI/custom gestures);
+          - UINavigationController push/pop, UIViewController present/dismiss, tab selection and page transitions;
+          - accessibility values, control values (switch/slider/stepper/segmented control), and interaction state.
+
+          Example usage on a computer that already has a compatible Frida setup and a test
+          device/app process:
+
+          ```bash
+          frida -U -f YOUR_APP_BUNDLE_ID -l frida_ui_inspector.js
+          ```
+
+          Depending on iOS version, signing and device configuration, attaching to an app may
+          require a permitted debug build, Frida Gadget, or an authorized test device setup.
+          This workflow does not bypass code signing, FairPlay, jailbreak checks or app security.
+
+          Save Frida's JSON messages to a log file, then organize them by `screen_appeared`,
+          `ui_hierarchy`, `control_action`, `navigation_push` and `navigation_present` to build
+          a verified page/interaction map. The script does not collect network traffic,
+          domains, API endpoints, images, fonts, audio or video.
+          MD
+
+      - name: Generate final UI and feature report
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$PYTHON" - "$ANALYSIS_DIR" "$APP_DIR" "$MACHO_BINARY_COUNT" <<'PY'
+          import json, os, pathlib, sys
+          root, app, macho_count = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), int(sys.argv[3])
+          meta_file = root / 'metadata' / 'bundle_metadata.json'
+          meta = json.loads(meta_file.read_text(encoding='utf-8')) if meta_file.exists() else {}
+          ui_file = root / 'ui_analysis' / 'ui_static_map.json'
+          ui = json.loads(ui_file.read_text(encoding='utf-8')) if ui_file.exists() else {}
+          lines = [
+              '# iOS App UI / Feature Reverse Analysis', '',
+              '> 本报告区分静态证据与动态验证。静态候选不是已确认页面或已确认功能。', '',
+              '## 1. App 基本信息',
+              ('- App identity: hidden in the Actions summary.' if os.environ.get('REDACT_APP_IDENTITY', 'true').lower() == 'true' else f'- App bundle: `{app.name}`'),
+              f'- Bundle count: {meta.get("bundle_count", 0)}',
+              f'- Mach-O files scanned: {macho_count}', '',
+              '## 2. UI 入口与界面定义',
+              '- 启动 Storyboard / NIB / Scene 配置：`metadata/bundle_metadata.json`、`ui_analysis/ui_entry_points.md`',
+              '- 编译 Storyboard / NIB 清单：`ui_analysis/ui_files_manifest.csv`',
+              '- NIB 文件清单及 Linux 解码限制记录：`ui_analysis/interface_builder/`',
+              '- 本地化界面文本：`ui_analysis/localized_text/`',
+              '- UI 文件索引：`ui_analysis/localized_text_index.json`', '',
+              '## 3. 页面与组件候选',
+              f'- UI 文件/目录数：{ui.get("ui_definition_file_count", 0)}',
+              f'- 类/类型候选：{ui.get("objc_or_swift_type_candidates", 0)}',
+              f'- 交互方法候选：{ui.get("interaction_method_candidates", 0)}',
+              f'- 导航 API 候选：{ui.get("navigation_api_candidates", 0)}',
+              '- 详细清单：`ui_analysis/ui_static_map.md`、`feature_map.csv`', '',
+              '## 4. 交互与页面跳转线索',
+              '- 按钮/控件方法名候选：`ui_analysis/interaction_candidates.csv`',
+              '- 导航 API 出现位置：`ui_analysis/navigation_candidates.csv`',
+              '- 这些只是静态符号线索；需要动态操作才能确认真实跳转条件与结果。', '',
+              '## 5. 代码实现线索（新增函数级分析）',
+              '- Objective-C 类和头文件：`objc/`',
+              '- Swift 类型、协议和 demangle 信息：`swift/`',
+              '- Mach-O 函数、符号、导入导出及指令：`macho/`',
+              '- 全量函数地址/大小/基本块/调用引用：`function_analysis/function_index.csv`',
+              '- 函数识别诊断：`macho/function_analysis_status.json`、`FUNCTION_ANALYSIS_VALIDATION.json`',
+              '- 按功能归类的近似伪代码与实现流程：`function_analysis/FEATURE_PSEUDOCODE.md`',
+              '- 单函数 pdc 输出：`function_analysis/<binary>/<arch>/*.md`',
+              '- 二进制字符串索引：`function_analysis/string_index.csv`',
+              '- 逐函数控制流/调用点档案：`function_analysis/function_details/`',
+              '- 函数级细节索引：`function_analysis/function_detail_index.csv`',
+              '- 函数调用关系图：`function_analysis/callgraph_edges.csv`',
+              '- 功能到函数的证据映射：`function_analysis/feature_function_map.csv`',
+              '- 功能覆盖统计：`function_analysis/feature_coverage.csv`',
+              '- 反汇编失败记录：`function_analysis/pdfj_failures.csv`',
+              '- 控制流图、函数元信息和局部变量：`cfg_analysis/`',
+              '- 逐功能实现档案：`function_analysis/FEATURE_IMPLEMENTATION_DOSSIERS.md`',
+              '- 功能映射索引：`feature_map.csv`',
+              '- 全量 bundle / 文件 / SHA-256 清单：`bundle_audit/file_inventory.csv`、`bundle_audit/bundle_inventory.json`',
+              '- 资源类型和文件清单：`resources/resource_type_summary.json`、`resources/resource_inventory.csv`',
+              '- 图标、图片文件、Assets.car，以及 .xcassets/.appiconset/.imageset 目录内的资源与目录元数据均已排除。',
+              '- PrivacyInfo.xcprivacy：`bundle_audit/privacy_manifest_summary.json`',
+              '- 代码签名和 entitlements：`signing/code_signature_audit.json`、`signing/entitlements.json`',
+              '- Provisioning Profile 摘要：`signing/provisioning_profile_summary.json`',
+              '- 动态库依赖 / Loader 命令：`dependencies/linked_libraries.csv`、`dependencies/loader_metadata.csv`',
+              '- URL 常量（已剔除 userinfo/query/fragment）：`string_analysis/sanitized_url_literals.csv`',
+              '- 疑似密钥指示器（不输出原始值）：`string_analysis/secret_like_indicators.csv`',
+              '- API 家族线索统计：`string_analysis/api_family_summary.json`', '',
+              '## 6. 动态 UI 检查',
+              '- Frida 检查脚本：`runtime_ui/frida_ui_inspector.js`',
+              '- 使用说明：`runtime_ui/README_RUNTIME_CAPTURE.md`',
+              '- Linux Runner 不会自动连接个人 iPhone，因此本次静态工作流不会生成真实运行截图。', '',
+              '## 7. 数据范围与隐私处理',
+              '- 非图像资源清单记录路径、类型、大小和 SHA-256；图标、图片、Assets.car 及 Asset Catalog 子目录均不纳入分析或报告。',
+              '- 隐私显示：Actions 控制台与 Job Summary 隐去 App 名称、Bundle ID、可执行文件名及目标路径；下载的分析报告仍保留详细元数据。',
+              '- 函数索引采用 r2pipe 的 cmdj JSON 接口生成，避免原先 radare2 CLI 重定向导致函数 JSON 为空；未成功识别函数时验证步骤会使 Job 明确失败。',
+              '- URL 常量只输出 scheme、host 和经过清理的 path；query、fragment、userinfo 不会写入 URL 报告。',
+              '- 疑似密钥只记录类型、所在二进制和地址，不输出候选值；仍应人工检查原始字符串索引。',
+              '- 本工作流不抓取运行时网络流量，也不上传原始 IPA 或原始 Mach-O。', '',
+              '## 8. 分析限制',
+              '- SwiftUI/UIKit 动态创建的界面，无法保证仅凭 IPA 静态还原完整 View 层级。',
+              '- 符号剥离、混淆、优化、加密和运行时生成代码会减少可识别的类与方法。',
+              '- 不能从 IPA 完整恢复原始源码、注释、变量名或服务端实现。',
+              '- 按钮真实行为、页面状态和功能调用顺序，需要在可运行的授权设备/模拟环境中动态验证。',
+              '- pdc 伪代码属于反编译近似结果；功能档案以函数地址、调用引用、字符串引用和指令级分支证据为依据。',
+              '- 性能优化：工具链缓存、每个架构只做一次全局 radare2 分析、逐函数使用 `af` 定点分析、Mach-O 魔数清单复用、按实际 CPU/RAM 自动并行。',
+              '- 默认完整模式会逐一尝试所有已识别函数的 pdc 与详细指令分析；大型 IPA 仍可能达到 Runner 磁盘或内存限制。',
+              '- Job 时间上限为 6 小时（360 分钟），使用 GitHub Free 可用的标准托管 Ubuntu 24.04；不需要自托管设备或付费 Larger Runner。',
+              '- 工作流仅由 workflow_dispatch 手动启动，避免每次 push 自动消耗私有仓库的月度 Actions 分钟数；分析产物保留 1 天以降低存储占用。',
+              '- 标准 Runner 资源随仓库类型变化：公开仓库通常为 4 vCPU / 16 GB RAM，私有仓库通常为 2 vCPU / 8 GB RAM；请以当前 GitHub Runner 文档及运行日志为准。',
+              '- Linux 使用 ipsw、radare2、LLVM 和 OpenSSL；Apple codesign 的信任链/平台策略验证及 ibtool NIB 对象层级解码不在 Linux 等价能力范围内。',
+              '- 调用图只包含反汇编中可解析到函数地址的直接调用；间接调用可能无法解析。',
+              '- 分支指令只说明程序可能经过的控制流，不证明该分支在一次具体运行中已执行。',
+              '- 工具无法恢复原始源码、注释、准确变量名或未包含在客户端 IPA 中的服务端实现。', '',
+          ]
+          (root / 'ULTIMATE_REPORT.md').write_text('\n'.join(lines), encoding='utf-8')
+          PY
+
+          {
+            echo '## UI / Feature reverse analysis artifacts generated'
+            if [[ "${REDACT_APP_IDENTITY:-true}" == 'true' ]]; then
+              echo '- App identity: hidden in the Actions summary and masked in logs.'
+            else
+              echo "- App: \`$(basename "$APP_DIR")\`"
+            fi
+            echo "- Mach-O files scanned: **$MACHO_BINARY_COUNT**"
+            echo '- Main report: `ULTIMATE_REPORT.md`'
+            echo '- UI map: `ui_analysis/ui_static_map.md`'
+            echo '- Feature index: `feature_map.csv`'
+            echo '- Function-level pseudocode: `function_analysis/FEATURE_PSEUDOCODE.md`'
+            echo '- Full function index: `function_analysis/function_index.csv`'
+            echo '- Feature dossiers: `function_analysis/FEATURE_IMPLEMENTATION_DOSSIERS.md`'
+            echo '- Function call graph: `function_analysis/callgraph_edges.csv`'
+            echo '- Runtime inspector: `runtime_ui/frida_ui_inspector.js` (tap call stacks, pop/dismiss, tabs and page transitions)'
+            echo '- Bundle/signing/privacy audit: `bundle_audit/`, `signing/`'
+            echo '- Non-image resources only; icons, images and Assets.car are excluded: `resources/`'
+            echo '- Dependency/load-command graph: `dependencies/`'
+            echo '- Sanitized URL and secret indicators: `string_analysis/`'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Validate deep function analysis (fail instead of reporting a false success)
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$PYTHON" - "$ANALYSIS_DIR" <<'PYVALIDATE'
+          import csv, json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          fa = root / 'function_analysis'
+          macho = root / 'macho'
+
+          def rows(path):
+              try:
+                  with path.open(encoding='utf-8-sig', newline='') as stream:
+                      return list(csv.DictReader(stream))
+              except OSError:
+                  return []
+
+          function_rows = rows(fa / 'function_index.csv')
+          details = rows(fa / 'function_detail_index.csv')
+          pseudo_rows = []
+          for path in fa.glob('*/*/decompiled_function_index.csv'):
+              pseudo_rows.extend(rows(path))
+
+          try:
+              scan = json.loads((macho / 'function_analysis_status.json').read_text(encoding='utf-8'))
+          except Exception:
+              scan = {'architecture_records': 0, 'function_count': 0, 'encrypted_architectures': 0,
+                      'indexed_architectures': 0, 'failed_architectures': 0, 'statuses': []}
+
+          report = {
+              'function_index_rows': len(function_rows),
+              'pseudocode_attempt_rows': len(pseudo_rows),
+              'function_detail_rows': len(details),
+              'direct_callgraph_edges': len(rows(fa / 'callgraph_edges.csv')),
+              'architecture_records': scan.get('architecture_records', 0),
+              'indexed_architectures': scan.get('indexed_architectures', 0),
+              'encrypted_architectures': scan.get('encrypted_architectures', 0),
+              'failed_architectures': scan.get('failed_architectures', 0),
+              'main_executable_architectures': scan.get('main_executable_architectures', 0),
+              'main_executable_functions': scan.get('main_executable_functions', 0),
+              'main_executable_encrypted': scan.get('main_executable_encrypted', False),
+              'status': 'passed',
+              'reason': None,
+          }
+
+          if report['function_index_rows'] == 0:
+              statuses = scan.get('statuses', [])
+              encrypted = [x for x in statuses if x.get('encrypted')]
+              eligible = [x for x in statuses if not x.get('encrypted')]
+              if statuses and encrypted and not any(int(x.get('function_count', 0) or 0) for x in eligible):
+                  reason = 'No function index was produced because every indexed architecture is encrypted or otherwise unavailable. Supply an authorized decrypted IPA to analyze encrypted code.'
+              else:
+                  reason = 'Radare2 produced zero functions for all eligible Mach-O architectures. Inspect function_status_*.json, r2pipe_*.stderr.txt and r2_error_*.txt; this run is not a successful deep reverse-analysis.'
+              report['status'] = 'failed'
+              report['reason'] = reason
+          elif report['main_executable_architectures'] == 0:
+              report['status'] = 'partial'
+              report['reason'] = 'No main-executable architecture record was produced; only secondary bundle binaries may have been analyzed.'
+          elif report['main_executable_encrypted'] or report['main_executable_functions'] == 0:
+              report['status'] = 'partial'
+              report['reason'] = 'The main app executable is encrypted or has no recoverable function index. Secondary frameworks may be indexed, but the app implementation itself is not fully analyzed.'
+          elif report['pseudocode_attempt_rows'] == 0:
+              report['status'] = 'failed'
+              report['reason'] = 'Functions were indexed, but no pseudocode attempts were recorded.'
+          elif report['function_detail_rows'] == 0:
+              report['status'] = 'failed'
+              report['reason'] = 'Functions were indexed and pseudocode was attempted, but no per-function detail dossiers were created.'
+          elif report['pseudocode_attempt_rows'] < report['function_index_rows']:
+              report['status'] = 'partial'
+              report['reason'] = 'Some indexed functions did not receive a pseudocode attempt; inspect per-architecture decompiled_function_index.csv files.'
+          elif report['function_detail_rows'] < report['pseudocode_attempt_rows']:
+              report['status'] = 'partial'
+              report['reason'] = 'Some pseudocode-indexed functions could not be prepared for CFG/detail analysis; inspect pdfj_failures.csv and architecture slice diagnostics.'
+
+          (root / 'FUNCTION_ANALYSIS_VALIDATION.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+          summary = [
+              '## Deep function-analysis validation',
+              f"- Status: **{report['status']}**",
+              f"- Function index rows: {report['function_index_rows']}",
+              f"- Pseudocode attempt rows: {report['pseudocode_attempt_rows']}",
+              f"- Function detail rows: {report['function_detail_rows']}",
+              f"- Direct call graph edges: {report['direct_callgraph_edges']}",
+              f"- Encrypted Mach-O architectures: {report['encrypted_architectures']}",
+              f"- Failed Mach-O architecture analyses: {report['failed_architectures']}",
+              f"- Main executable architectures: {report['main_executable_architectures']}",
+              f"- Main executable functions: {report['main_executable_functions']}",
+              f"- Main executable encrypted: {report['main_executable_encrypted']}",
+          ]
+          if report['reason']:
+              summary.append(f"- Reason: {report['reason']}")
+          with open(__import__('os').environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as stream:
+              stream.write('\\n'.join(summary) + '\\n')
+          print(json.dumps(report, ensure_ascii=False))
+          if report['status'] in {'failed', 'partial'}:
+              raise SystemExit(1)
+          PYVALIDATE
+
+      - name: Upload UI and feature analysis (including partial diagnostics)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-app-deep-reverse-analysis
+          path: .ipa-reverse-work/analysis/
+          if-no-files-found: warn
+          compression-level: 1
+          retention-days: 1
