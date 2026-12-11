@@ -10,13 +10,14 @@ permissions:
 
 concurrency:
   group: ipa-ui-reverse-${{ github.ref }}
-  cancel-in-progress: true
+  # 不因新 push 自动杀掉正在进行的深度分析。
+  cancel-in-progress: false
 
 jobs:
   reverse-analysis:
     name: Analyze UI structure and app implementation
-    # 24 小时任务需要已注册的 macOS self-hosted Runner；GitHub-hosted macOS 最长 6 小时。
-    runs-on: [macOS]
+    # GitHub-hosted Ubuntu；标准 Runner 实际资源取决于仓库可见性与计划。
+    runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
       WORK_DIR: ${{ github.workspace }}/.ipa-reverse-work
@@ -25,6 +26,9 @@ jobs:
       MAX_PSEUDOCODE_PER_BINARY: '0' # 0 = no artificial per-binary limit
       MAX_PSEUDOCODE_TOTAL: '0'      # 0 = no artificial global limit
       MAX_FUNCTION_DETAILS: '0'     # 0 = detail every successfully indexed function
+      MAX_PARALLEL_DECOMPILERS: '0' # 0 = auto-detect CPU and available RAM
+      MAX_PARALLEL_FUNCTION_DETAILS: '0' # 0 = auto-detect CPU and available RAM
+      PYTHONUNBUFFERED: '1'
 
     steps:
       - name: Checkout repository
@@ -32,23 +36,109 @@ jobs:
         with:
           fetch-depth: 1
           lfs: true
+          persist-credentials: false
 
-      - name: Install reverse-engineering tools
+      - name: Restore cached reverse-engineering toolchain
+        uses: actions/cache/restore@v4
+        id: re-tool-cache
+        with:
+          path: ~/.local
+          key: ubuntu-24.04-ipa-tools-radare2-6.2.6-ipsw-v1
+
+      - name: Install Linux reverse-engineering toolchain (maximum parallel build)
         shell: bash
         run: |
           set -euo pipefail
-          brew install blacktop/tap/ipsw radare2
+          BUILD_JOBS="$(nproc)"
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git xz-utils unzip zip file jq \
+            python3 python3-venv python3-pip \
+            build-essential cmake meson ninja-build pkg-config \
+            llvm clang lld libclang-dev libmagic1 libmagic-dev \
+            libssl-dev zlib1g-dev liblz4-dev libzstd-dev libcapstone-dev \
+            openssl libplist-utils
+
+          mkdir -p "$HOME/.local/bin" "$RUNNER_TEMP/ipsw" "$RUNNER_TEMP/radare2"
+          export PATH="$HOME/.local/bin:$PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "PYTHON=$(command -v python3)" >> "$GITHUB_ENV"
+          echo "BUILD_JOBS=$BUILD_JOBS" >> "$GITHUB_ENV"
+
+          # LLVM supplies Mach-O-aware lipo / objdump / nm equivalents on Linux.
+          find_llvm_tool() {
+            local name="$1" found=''
+            found="$(command -v "$name" || true)"
+            if [[ -z "$found" ]]; then
+              found="$(find /usr/lib/llvm-* /usr/bin -type f -name "$name" -print 2>/dev/null | sort -V | tail -n 1)"
+            fi
+            [[ -n "$found" && -x "$found" ]] || { echo "::error::Missing LLVM tool: $name"; exit 1; }
+            printf '%s' "$found"
+          }
+          ln -sf "$(find_llvm_tool llvm-lipo)" "$HOME/.local/bin/lipo"
+          ln -sf "$(find_llvm_tool llvm-objdump)" "$HOME/.local/bin/llvm-objdump"
+          ln -sf "$(find_llvm_tool llvm-nm)" "$HOME/.local/bin/nm"
+
+          # Download/install ipsw only on a tool-cache miss.
+          if [[ ! -x "$HOME/.local/bin/ipsw" ]]; then
+            # Official Linux x86_64 CLI asset only; exclude macOS extras / daemon packages.
+            python3 - <<'PYINSTALL'
+          import json, pathlib, urllib.request
+          api = 'https://api.github.com/repos/blacktop/ipsw/releases/latest'
+          request = urllib.request.Request(api, headers={'Accept':'application/vnd.github+json','User-Agent':'ipa-reverse-workflow'})
+          with urllib.request.urlopen(request, timeout=60) as response:
+              release = json.load(response)
+          assets = [a for a in release.get('assets', [])
+                    if a.get('name','').lower().startswith('ipsw_')
+                    and 'linux_x86_64' in a.get('name','').lower()
+                    and a.get('name','').lower().endswith(('.tar.gz','.tgz'))
+                    and 'extras' not in a.get('name','').lower()
+                    and 'frida' not in a.get('name','').lower()]
+          if not assets:
+              raise SystemExit('No official Linux x86_64 ipsw release asset found.')
+          asset = assets[0]
+          dest = pathlib.Path('/tmp/ipsw-linux.tar.gz')
+          req = urllib.request.Request(asset['browser_download_url'], headers={'User-Agent':'ipa-reverse-workflow'})
+          with urllib.request.urlopen(req, timeout=180) as response, dest.open('wb') as output:
+              output.write(response.read())
+          print('Downloaded', asset['name'])
+          PYINSTALL
+            tar -xzf /tmp/ipsw-linux.tar.gz -C "$RUNNER_TEMP/ipsw"
+            ipsw_bin="$(find "$RUNNER_TEMP/ipsw" -type f -name ipsw -perm -u+x -print -quit)"
+            [[ -n "$ipsw_bin" ]] || { echo '::error::ipsw binary missing in Linux release archive'; exit 1; }
+            install -m 0755 "$ipsw_bin" "$HOME/.local/bin/ipsw"
+          fi
+
+          # Build radare2 only when the cached installation is unavailable.
+          if [[ ! -x "$HOME/.local/bin/r2" && ! -x "$HOME/.local/bin/radare2" ]] && ! command -v r2 >/dev/null 2>&1; then
+            R2_VERSION="6.2.6"
+            curl -fsSL "https://github.com/radareorg/radare2/releases/download/${R2_VERSION}/radare2-${R2_VERSION}.tar.xz" -o "$RUNNER_TEMP/radare2.tar.xz"
+            tar -xJf "$RUNNER_TEMP/radare2.tar.xz" -C "$RUNNER_TEMP/radare2"
+            r2_source="$RUNNER_TEMP/radare2/radare2-${R2_VERSION}"
+            [[ -d "$r2_source" ]] || r2_source="$(find "$RUNNER_TEMP/radare2" -mindepth 1 -maxdepth 1 -type d -print -quit)"
+            (cd "$r2_source" && MAKEFLAGS="-j${BUILD_JOBS}" ./sys/user.sh)
+          fi
+
           {
-            echo "PYTHON=$(command -v python3)"
-            echo "PATH=$(brew --prefix)/bin:$PATH"
-          } >> "$GITHUB_ENV"
-          {
-            echo '### Tool versions'
-            ipsw version 2>&1 | head -n 2 || true
-            r2 -v 2>&1 | head -n 1 || true
-            python3 --version
-            xcrun --find ibtool 2>/dev/null || true
+            echo '### Linux toolchain / host capacity'
+            echo "- OS: $(. /etc/os-release && echo "$PRETTY_NAME")"
+            echo "- CPU threads: $(nproc)"
+            echo "- RAM: $(awk '/MemTotal/ {printf "%.1f GiB", $2/1024/1024}' /proc/meminfo)"
+            echo "- Disk: $(df -h "$GITHUB_WORKSPACE" | awk 'NR==2 {print $2 " total, " $4 " available"}')"
+            echo "- LLVM lipo: $(lipo --version 2>&1 | head -n 1)"
+            echo "- LLVM objdump: $(llvm-objdump --version 2>&1 | head -n 1)"
+            echo "- ipsw: $(ipsw version 2>&1 | head -n 1)"
+            echo "- radare2: $(r2 -v 2>&1 | head -n 1)"
+            echo "- Python: $(python3 --version)"
+            echo '- Apple ibtool / codesign trust-policy verifier / security / assetutil are not part of this Linux toolchain; ipsw / OpenSSL are used for portable Mach-O signature metadata, entitlements and CMS profile inspection; NIB hierarchy decoding is marked unavailable.'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save reverse-engineering toolchain cache
+        if: steps.re-tool-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.local
+          key: ubuntu-24.04-ipa-tools-radare2-6.2.6-ipsw-v1
 
       - name: Find root IPA and extract the main app
         shell: bash
@@ -119,7 +209,7 @@ jobs:
 
           app_dir="${app_candidates[0]}"
           info_plist="$app_dir/Info.plist"
-          executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$info_plist" 2>/dev/null || true)"
+          executable="$("$PYTHON" -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1], "rb")).get("CFBundleExecutable", ""))' "$info_plist" 2>/dev/null || true)"
           [[ -n "$executable" && -f "$app_dir/$executable" ]] || {
             echo '::error::无法通过 Info.plist 的 CFBundleExecutable 找到主程序。'
             exit 1
@@ -220,19 +310,24 @@ jobs:
               rel = src.relative_to(app)
               safe = str(rel).replace('/', '__')
               target = localized_out / (safe + '.json')
-              proc = subprocess.run(
-                  ['plutil', '-convert', 'json', '-o', '-', str(src)],
-                  capture_output=True, text=True
-              )
-              if proc.returncode == 0:
-                  try:
-                      parsed = json.loads(proc.stdout)
-                      target.write_text(json.dumps(parsed, ensure_ascii=False, indent=2), encoding='utf-8')
-                      localized.append({'path': str(rel), 'json': str(target.relative_to(ui_out)), 'entries': len(parsed) if isinstance(parsed, dict) else None})
-                      continue
-                  except Exception:
-                      pass
-              localized.append({'path': str(rel), 'json': None, 'entries': None, 'note': 'plutil could not parse this file'})
+              raw_bytes = src.read_bytes()
+              parsed = None
+              try:
+                  parsed = plistlib.loads(raw_bytes)
+              except Exception:
+                  # Fallback for legacy OpenStep .strings files (key = value;).
+                  text = raw_bytes.decode('utf-8', 'replace')
+                  pairs = re.findall(r'"((?:\\.|[^"\\])*)"\s*=\s*"((?:\\.|[^"\\])*)"\s*;', text)
+                  if pairs:
+                      def unescape(value):
+                          try: return json.loads('"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"')
+                          except Exception: return value
+                      parsed = {unescape(k): unescape(v) for k, v in pairs}
+              if parsed is not None:
+                  target.write_text(json.dumps(parsed, ensure_ascii=False, indent=2, default=str), encoding='utf-8')
+                  localized.append({'path': str(rel), 'json': str(target.relative_to(ui_out)), 'entries': len(parsed) if isinstance(parsed, dict) else None})
+              else:
+                  localized.append({'path': str(rel), 'json': None, 'entries': None, 'note': 'plistlib/OpenStep parser could not parse this file'})
 
           (ui_out / 'localized_text_index.json').write_text(
               json.dumps(localized, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -295,7 +390,10 @@ jobs:
               rel = str(path.relative_to(app))
               suffix = path.suffix.lower() or '[no extension]'
               # 不收录图标、图片及 Assets.car（其中可能封装图标/图片）。
-              if suffix in image_asset_suffixes:
+              if suffix in image_asset_suffixes or any(
+                  parent.suffix.lower() in {'.xcassets', '.appiconset', '.imageset'}
+                  for parent in path.parents
+              ):
                   continue
               size = path.stat().st_size
               extension_counts[suffix] += 1
@@ -367,7 +465,7 @@ jobs:
               })
           write_json(audit/'privacy_manifest_summary.json', privacy)
 
-          # 3) Code signature / entitlements audit. Values are metadata, not signature bypasses.
+          # 3) Portable signature metadata / entitlements audit (Linux cannot perform Apple's trust-policy codesign verification).
           signature_rows, entitlement_rows, profile_rows = [], [], []
           bundle_dirs = [app] + [p for p in app.rglob('*') if p.is_dir() and p.suffix.lower() in {'.app','.appex','.framework','.xpc'}]
           seen = set()
@@ -375,30 +473,39 @@ jobs:
               rel = str(bundle.relative_to(app)) if bundle != app else '.'
               if rel in seen: continue
               seen.add(rel)
-              rc, out, err = run(['codesign','-dv','--verbose=4',str(bundle)], timeout=30)
-              signature_text = (out+err).decode('utf-8','replace')
+              info = load_plist(bundle / 'Info.plist')
+              executable_name = info.get('CFBundleExecutable') if isinstance(info, dict) else None
+              executable = bundle / executable_name if executable_name else None
+              if not executable or not executable.is_file():
+                  signature_rows.append({'bundle':rel,'binary':None,'signature_metadata_status':'no_bundle_executable_found',
+                                         'apple_trust_verification':'not_available_on_linux'})
+                  continue
+              src_rc, src_out, src_err = run(['ipsw','macho','info',str(executable),'--sig'], timeout=120)
+              signature_text = (src_out + src_err).decode('utf-8','replace')
               fields = {}
               for line in signature_text.splitlines():
-                  if '=' in line:
-                      k,v=line.split('=',1)
-                      if k in {'Identifier','Format','CodeDirectory','Signature','Authority','TeamIdentifier','Sealed Resources','Internal requirements count','Runtime Version','Platform','CDHash','Executable'}:
-                          fields[k]=v.strip()
-              vrc, vout, verr = run(['codesign','--verify','--deep','--strict',str(bundle)], timeout=60)
-              signature_rows.append({'bundle':rel,'display':fields,'verify_exit_code':vrc,
-                                     'verify_message':(vout+verr).decode('utf-8','replace')[:1200]})
-              erc, eout, eerr = run(['codesign','-d','--entitlements',':-',str(bundle)], timeout=30)
-              raw = eout+eerr
+                  m = re.match(r'\s*([^:=]+?)\s*[:=]\s*(.+?)\s*$', line)
+                  if m and m.group(1).strip().lower() in {'identifier','cdhash','team identifier','flags','code limit','version','hashes','platform'}:
+                      fields[m.group(1).strip()] = m.group(2).strip()
+              signature_rows.append({'bundle':rel,'binary':str(executable.relative_to(app)),
+                                     'signature_metadata_status':'extracted' if src_rc == 0 else 'unavailable_or_unsigned',
+                                     'signature_metadata':fields,'raw_signature_excerpt':signature_text[:6000],
+                                     'apple_trust_verification':'not_performed_linux_has_no_apple_codesign_policy_engine',
+                                     'ipsw_exit_code':src_rc})
+              erc, eout, eerr = run(['ipsw','macho','info',str(executable),'--ent'], timeout=120)
+              raw = eout + eerr
               parsed = {}
-              for candidate in (raw,):
-                  starts=[i for i in (candidate.find(b'<?xml'),candidate.find(b'bplist00')) if i>=0]
-                  if starts:
-                      try: parsed=plistlib.loads(candidate[min(starts):]); break
-                      except Exception: pass
-              if isinstance(parsed,dict) and parsed:
-                  entitlement_rows.append({'bundle':rel,'entitlements':parsed})
+              starts = [i for i in (raw.find(b'<?xml'), raw.find(b'bplist00')) if i >= 0]
+              if starts:
+                  try: parsed = plistlib.loads(raw[min(starts):])
+                  except Exception: parsed = {}
+              if isinstance(parsed, dict) and parsed:
+                  entitlement_rows.append({'bundle':rel,'binary':str(executable.relative_to(app)),'entitlements':parsed,
+                                           'decode_exit_code':erc})
 
           for profile in sorted(app.rglob('embedded.mobileprovision')):
-              rc, out, err = run(['security','cms','-D','-i',str(profile)], timeout=30)
+              # CMS signature is parsed/checked cryptographically; -noverify deliberately skips Apple CA trust validation.
+              rc, out, err = run(['openssl','cms','-verify','-inform','DER','-in',str(profile),'-noverify'], timeout=60)
               data = {}
               if rc == 0:
                   try: data=plistlib.loads(out)
@@ -415,7 +522,8 @@ jobs:
                   'provisioned_device_count':len(data.get('ProvisionedDevices',[]) or []) if data else 0,
                   'get_task_allow':ent.get('get-task-allow') if ent else None,
                   'aps_environment':ent.get('aps-environment') if ent else None,
-                  'entitlement_keys':sorted(ent.keys()) if ent else []
+                  'entitlement_keys':sorted(ent.keys()) if ent else [],
+                  'cms_signature_check':'verified_without_certificate_chain_validation' if rc == 0 else 'failed_or_unreadable'
               })
           write_json(signing/'code_signature_audit.json', signature_rows)
           write_json(signing/'entitlements.json', entitlement_rows)
@@ -430,13 +538,13 @@ jobs:
               rel = str(path.relative_to(app))
               arc_rc, arc_out, _ = run(['lipo','-archs',str(path)], timeout=15)
               archs = arc_out.decode('utf-8','replace').strip().split() if arc_rc == 0 else []
-              lrc, lout, lerr = run(['otool','-L',str(path)], timeout=30)
+              lrc, lout, lerr = run(['llvm-objdump','--macho','--dylibs-used',str(path)], timeout=30)
               lines = lout.decode('utf-8','replace').splitlines()[1:]
               for line in lines:
                   value=line.strip()
                   if value:
                       dependency_rows.append({'binary':rel,'architectures':' '.join(archs),'dependency':value})
-              crc, cout, cerr = run(['otool','-l',str(path)], timeout=45)
+              crc, cout, cerr = run(['llvm-objdump','--macho','--private-headers',str(path)], timeout=45)
               text=cout.decode('utf-8','replace')
               current_command=''
               for line in text.splitlines():
@@ -487,15 +595,18 @@ jobs:
           print(f'UI definition files/directories found: {len(rows)}')
           PY
 
-          # ibtool 对编译后的 NIB 尝试导出对象层级；失败只记录，不阻断其它分析。
+          # ibtool is an Apple-only utility. Preserve exact NIB paths/sizes and mark hierarchy decoding unavailable on Linux.
           nib_index=0
           while IFS= read -r -d '' nib; do
             nib_index=$((nib_index + 1))
             relative="${nib#"$APP_DIR"/}"
             safe_name="$(printf '%s' "$relative" | sed 's#[^A-Za-z0-9._-]#_#g')"
-            ibtool --objects --output-format human-readable-text "$nib" \
-              > "$ANALYSIS_DIR/ui_analysis/interface_builder/${nib_index}_${safe_name}.txt" \
-              2> "$ANALYSIS_DIR/ui_analysis/interface_builder/${nib_index}_${safe_name}.stderr.txt" || true
+            {
+              echo "NIB: $relative"
+              echo "Size: $(stat -c '%s' "$nib") bytes"
+              echo 'Object hierarchy decoding: unavailable on Linux (Apple ibtool is not distributed for Linux).'
+              echo 'The binary remains available in the original extracted IPA for later Apple-tool inspection.'
+            } > "$ANALYSIS_DIR/ui_analysis/interface_builder/${nib_index}_${safe_name}.txt"
           done < <(find "$APP_DIR" -type f -name '*.nib' -print0)
 
           # 将 Info.plist 中声明的主 Storyboard / Scene 配置单独列出，便于定位启动入口。
@@ -522,9 +633,35 @@ jobs:
           mkdir -p "$ANALYSIS_DIR/macho" "$ANALYSIS_DIR/objc" "$ANALYSIS_DIR/swift"
           binary_count=0
 
-          # 先完整生成 NUL 分隔文件清单，避免循环体失败时 find 因管道提前关闭而报 stdout 错误。
+          # 只读文件头识别 Mach-O，避免对 Bundle 中每个资源启动一次 `file` 子进程。
+          # 同时识别 thin 32/64-bit 与 FAT/FAT64 两种字节序。
           macho_file_list="$WORK_DIR/macho_files.nul"
-          find "$APP_DIR" -type f -print0 > "$macho_file_list"
+          "$PYTHON" - "$APP_DIR" "$macho_file_list" <<'PYMAGIC'
+          import os, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          out = pathlib.Path(sys.argv[2])
+          magics = {
+              bytes.fromhex(x) for x in (
+                  'feedface', 'cefaedfe', 'feedfacf', 'cffaedfe',
+                  'cafebabe', 'bebafeca', 'cafebabf', 'bfbafeca'
+              )
+          }
+          found = 0
+          with out.open('wb') as stream:
+              for current, dirs, files in os.walk(root):
+                  dirs.sort()
+                  for name in sorted(files):
+                      path = pathlib.Path(current) / name
+                      try:
+                          with path.open('rb') as source:
+                              magic = source.read(4)
+                      except (OSError, PermissionError):
+                          continue
+                      if magic in magics:
+                          stream.write(os.fsencode(str(path)) + b'\0')
+                          found += 1
+          print(f'[macho-scan] Mach-O candidates found by magic: {found}')
+          PYMAGIC
 
           while IFS= read -r -d '' binary; do
             description="$(file -b "$binary" 2>/dev/null || true)"
@@ -541,7 +678,7 @@ jobs:
               echo "Path: $relative"
               echo "File: $description"
               echo "Size: $(du -h "$binary" | awk '{print $1}')"
-              echo "SHA256: $(shasum -a 256 "$binary" | awk '{print $1}')"
+              echo "SHA256: $(sha256sum "$binary" | awk '{print $1}')"
               echo "Architectures: $(lipo -archs "$binary" 2>/dev/null || echo unknown)"
               echo
               rabin2 -I "$binary" 2>&1 || true
@@ -576,9 +713,9 @@ jobs:
                   continue
                 fi
               fi
-              otool -arch "$arch" -hv "$binary" > "$out/header_${safe_arch}.txt" 2>&1 || true
-              otool -arch "$arch" -l "$binary" > "$out/load_commands_${safe_arch}.txt" 2>&1 || true
-              nm -arch "$arch" -m "$binary" > "$out/nm_${safe_arch}.txt" 2>&1 || true
+              llvm-objdump --macho --private-header --arch="$arch" "$binary" > "$out/header_${safe_arch}.txt" 2>&1 || true
+              llvm-objdump --macho --private-headers --arch="$arch" "$binary" > "$out/load_commands_${safe_arch}.txt" 2>&1 || true
+              nm --macho --arch="$arch" -m "$binary" > "$out/nm_${safe_arch}.txt" 2>&1 || true
               ipsw macho info "$binary" --arch "$arch" --header --loads --json \
                 > "$out/macho_info_${safe_arch}.json" 2> "$out/macho_info_${safe_arch}.stderr.txt" || true
               ipsw macho info "$binary" --arch "$arch" --objc \
@@ -595,14 +732,12 @@ jobs:
               ipsw swift-dump "$binary" --arch "$arch" --demangle --extra --headers --output "$swift_dir/headers_${safe_arch}" \
                 > "$swift_dir/swift_dump_${safe_arch}.txt" 2>&1 || true
 
-              r2 -q -A -c 'iI; afl; axt' "$thin_binary" \
-                > "$out/radare2_${safe_arch}.txt" 2>&1 || true
-              # 结构化函数清单：包含地址、大小、基本块、指令数、交叉引用/调用引用（若 r2 可识别）。
-              r2 -q -A -c 'aflj' "$thin_binary" \
-                > "$out/functions_${safe_arch}.json" 2> "$out/functions_${safe_arch}.stderr.txt" || true
-              # 字符串清单用于将界面文案与功能候选关联；不把字符串本身当作行为证明。
-              r2 -q -A -c 'izzj' "$thin_binary" \
-                > "$out/strings_${safe_arch}.json" 2> "$out/strings_${safe_arch}.stderr.txt" || true
+              # 全二进制自动分析只启动一次；通过 r2 `>` 将各类结果写入独立文件。
+              # 旧版这里启动 3 个独立 `r2 -A`，会重复执行昂贵的全局分析。
+              r2 -q -A -c "iI > \"$out/r2_info_${safe_arch}.txt\"; afl > \"$out/r2_afl_${safe_arch}.txt\"; axt > \"$out/r2_xrefs_${safe_arch}.txt\"; aflj > \"$out/functions_${safe_arch}.json\"; izzj > \"$out/strings_${safe_arch}.json\"" \
+                "$thin_binary" > "$out/radare2_${safe_arch}.txt" 2> "$out/radare2_${safe_arch}.stderr.txt" || true
+              cat "$out/r2_info_${safe_arch}.txt" "$out/r2_afl_${safe_arch}.txt" "$out/r2_xrefs_${safe_arch}.txt" \
+                > "$out/radare2_${safe_arch}.txt" 2>/dev/null || true
 
               # ipsw macho disass 支持 ARM64；其它架构保留符号/元数据，不尝试错误反汇编。
               if [[ "$FULL_DISASSEMBLY" == 'true' && ( "$arch" == 'arm64' || "$arch" == 'arm64e' ) ]]; then
@@ -765,6 +900,7 @@ jobs:
           "$PYTHON" - "$APP_DIR" "$ANALYSIS_DIR" "$WORK_DIR" <<'PY'
           import csv, json, os, pathlib, re, shutil, subprocess, sys
           from collections import defaultdict
+          from concurrent.futures import ThreadPoolExecutor
 
           app, root, work = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
           out_root = root / 'function_analysis'
@@ -1011,7 +1147,7 @@ jobs:
               # 使用 radare2 的 pdc 生成近似伪代码；不是源码恢复，也不保证每个架构/函数都能成功。
               try:
                   proc = subprocess.run(
-                      ['r2', '-q', '-A', '-c', f'pdc @ 0x{address:x}', str(binary)],
+                      ['r2', '-q', '-c', f'af @ 0x{address:x}; pdc @ 0x{address:x}', str(binary)],
                       capture_output=True, text=True, errors='replace', timeout=45
                   )
                   text = (proc.stdout or '').strip()
@@ -1030,14 +1166,58 @@ jobs:
           max_global_pseudocode = int(os.environ.get('MAX_PSEUDOCODE_TOTAL', '0'))
           full_pseudocode = os.environ.get('FULL_PSEUDOCODE', 'true').lower() in {'1','true','yes','on'}
 
-          for binary in sorted(p for p in app.rglob('*') if p.is_file()):
+          def available_cpu_count():
+              count = os.cpu_count() or 1
+              # Respect cgroup v2 CPU quota when the runner is containerized.
               try:
-                  desc = subprocess.run(['file', '-b', str(binary)], capture_output=True, text=True, timeout=5).stdout
+                  quota, period = open('/sys/fs/cgroup/cpu.max', encoding='ascii').read().split()[:2]
+                  if quota != 'max':
+                      count = min(count, max(1, (int(quota) + int(period) - 1) // int(period)))
               except Exception:
-                  continue
-              if 'Mach-O' not in desc:
-                  continue
+                  pass
+              return max(1, count)
 
+          def available_ram_gb():
+              host_available = 1
+              try:
+                  with open('/proc/meminfo', encoding='ascii') as stream:
+                      for line in stream:
+                          if line.startswith('MemAvailable:'):
+                              host_available = max(1, int(line.split()[1]) // (1024 * 1024))
+                              break
+              except Exception:
+                  host_available = max(1, (os.cpu_count() or 2) // 2)
+              # Respect cgroup v2 memory.max minus current use if a container memory cap exists.
+              try:
+                  limit_text = open('/sys/fs/cgroup/memory.max', encoding='ascii').read().strip()
+                  current_text = open('/sys/fs/cgroup/memory.current', encoding='ascii').read().strip()
+                  if limit_text != 'max':
+                      limit = int(limit_text)
+                      current = int(current_text)
+                      cgroup_available = max(1, (limit - current) // (1024 ** 3))
+                      host_available = min(host_available, cgroup_available)
+              except Exception:
+                  pass
+              return max(1, host_available)
+
+          def choose_workers(variable):
+              configured = int(os.environ.get(variable, '0') or 0)
+              if configured > 0:
+                  return max(1, configured)
+              # Budget approximately 2 GiB per targeted radare2 process; CPU count remains the hard cap.
+              return max(1, min(available_cpu_count(), available_ram_gb() // 2))
+
+          decompiler_workers = choose_workers('MAX_PARALLEL_DECOMPILERS')
+          decompiler_pool = ThreadPoolExecutor(max_workers=decompiler_workers)
+          print(f'[parallel] pseudocode workers={decompiler_workers}; detected CPU={available_cpu_count()}; available RAM={available_ram_gb()} GiB')
+
+          manifest_path = work / 'macho_files.nul'
+          if not manifest_path.is_file():
+              raise SystemExit('Mach-O manifest missing; the indexing stage must complete first.')
+          macho_paths = [pathlib.Path(os.fsdecode(item)) for item in manifest_path.read_bytes().split(b'\0') if item]
+          for binary in macho_paths:
+              if not binary.is_file():
+                  continue
               relative = str(binary.relative_to(app))
               binary_key = safe_name(relative)
               binary_root = root / 'macho' / binary_key
@@ -1158,42 +1338,47 @@ jobs:
 
                   scored.sort(key=lambda x: (x[0], x[1]['instructions'], x[1]['size']), reverse=True)
                   selected = scored if per_binary_limit <= 0 else scored[:per_binary_limit]
+                  if max_global_pseudocode > 0:
+                      selected = selected[:max(0, max_global_pseudocode - pseudocode_total)]
                   index_rows = []
-                  for rank, (score, row, address, cats) in enumerate(selected, 1):
-                      if max_global_pseudocode > 0 and pseudocode_total >= max_global_pseudocode:
-                          break
+                  batch_size = max(1, decompiler_workers * 2)
+                  for batch_start in range(0, len(selected), batch_size):
+                      batch = selected[batch_start:batch_start + batch_size]
                       if thin_binary is None:
-                          pseudo, rc = ('[无法生成该架构的 thin Mach-O 切片；已跳过 pdc。]', 1)
+                          pseudo_results = [('[无法生成该架构的 thin Mach-O 切片；已跳过 pdc。]', 1) for _ in batch]
                       else:
-                          pseudo, rc = run_decompiler(thin_binary, address)
-                      pseudocode_total += 1
-                      file_name = f'{rank:03d}_{address:x}.md'
-                      (arch_out / file_name).write_text(
-                          f"# {row['name']}\n\n"
-                          f"- Binary: `{relative}`\n- Architecture: `{arch}`\n"
-                          f"- Address: `{row['address']}`\n- Size: {row['size']} bytes\n"
-                          f"- Basic blocks / instructions: {row['basic_blocks']} / {row['instructions']}\n"
-                          f"- Feature-name candidates: {', '.join(cats) if cats else 'unclassified'}\n"
-                          f"- Call references: `{row['callrefs']}`\n"
-                          f"- Code references: `{row['codexrefs']}`\n"
-                          f"- Data references: `{row['datarefs']}`\n"
-                          f"- Resolved call targets: `{row.get('call_targets', '')}`\n"
-                          f"- Referenced strings (when xrefs resolve): `{row.get('string_refs', '')}`\n"
-                          f"- Function signature (if present in radare2 metadata): `{raw_func.get('signature', '')}`\n"
-                          f"- Calling convention (if present): `{raw_func.get('calltype', '')}`\n"
-                          f"- radare2 pdc exit code: {rc}\n\n"
-                          "## Approximate decompiler output\n\n```text\n"
-                          f"{pseudo or '[pdc 未返回内容；请参考同目录函数清单和原始反汇编]'}\n``\n",
-                          encoding='utf-8')
-                      index_rows.append({
-                          'rank': rank, 'binary': relative, 'arch': arch,
-                          'name': row['name'], 'address': row['address'],
-                          'size': row['size'], 'instructions': row['instructions'],
-                          'features': ';'.join(cats), 'pseudocode_file': file_name,
-                          'pdc_exit_code': rc,
-                      })
-                      for cat in cats:
-                          feature_groups[cat].append((row, pseudo, relative, arch, file_name))
+                          pseudo_results = list(decompiler_pool.map(
+                              lambda item: run_decompiler(thin_binary, item[2]), batch))
+                      for batch_offset, ((score, row, address, cats), (pseudo, rc)) in enumerate(zip(batch, pseudo_results), 1):
+                          rank = batch_start + batch_offset
+                          pseudocode_total += 1
+                          file_name = f'{rank:03d}_{address:x}.md'
+                          (arch_out / file_name).write_text(
+                              f"# {row['name']}\n\n"
+                              f"- Binary: `{relative}`\n- Architecture: `{arch}`\n"
+                              f"- Address: `{row['address']}`\n- Size: {row['size']} bytes\n"
+                              f"- Basic blocks / instructions: {row['basic_blocks']} / {row['instructions']}\n"
+                              f"- Feature-name candidates: {', '.join(cats) if cats else 'unclassified'}\n"
+                              f"- Call references: `{row['callrefs']}`\n"
+                              f"- Code references: `{row['codexrefs']}`\n"
+                              f"- Data references: `{row['datarefs']}`\n"
+                              f"- Resolved call targets: `{row.get('call_targets', '')}`\n"
+                              f"- Referenced strings (when xrefs resolve): `{row.get('string_refs', '')}`\n"
+                              f"- Function signature (if present in radare2 metadata): `{row.get('signature', '')}`\n"
+                              f"- Calling convention (if present): `{row.get('calling_convention', '')}`\n"
+                              f"- radare2 pdc exit code: {rc}\n\n"
+                              "## Approximate decompiler output\n\n```text\n"
+                              f"{pseudo or '[pdc 未返回内容；请参考同目录函数清单和原始反汇编]'}\n``\n",
+                              encoding='utf-8')
+                          index_rows.append({
+                              'rank': rank, 'binary': relative, 'arch': arch,
+                              'name': row['name'], 'address': row['address'],
+                              'size': row['size'], 'instructions': row['instructions'],
+                              'features': ';'.join(cats), 'pseudocode_file': file_name,
+                              'pdc_exit_code': rc,
+                          })
+                          for cat in cats:
+                              feature_groups[cat].append((row, pseudo, relative, arch, file_name))
 
                   with (arch_out / 'decompiled_function_index.csv').open('w', newline='', encoding='utf-8-sig') as f:
                       writer = csv.DictWriter(f, fieldnames=['rank','binary','arch','name','address','size','instructions','features','pseudocode_file','pdc_exit_code'])
@@ -1201,6 +1386,7 @@ jobs:
                   processed_binaries += 1
 
           # 全函数索引：即使没有生成伪代码，也保留地址和复杂度指标供后续人工定位。
+          decompiler_pool.shutdown(wait=True)
           with (out_root / 'function_index.csv').open('w', newline='', encoding='utf-8-sig') as f:
               fields = ['binary','arch','address','name','size','basic_blocks','instructions','signature','calling_convention','callrefs','codexrefs','datarefs','call_targets','string_refs']
               writer = csv.DictWriter(f, fieldnames=fields); writer.writeheader(); writer.writerows(all_functions)
@@ -1262,6 +1448,7 @@ jobs:
               f'- 函数索引记录：{len(all_functions)}',
               f'- 字符串索引记录：{len(all_strings)}',
               f'- 已尝试生成 pdc 的函数：{pseudocode_total}（完整模式：{full_pseudocode}；全局上限：{("无限制" if max_global_pseudocode == 0 else max_global_pseudocode)}；每个二进制架构单元上限：{("无限制" if per_binary_limit == 0 else per_binary_limit)}）',
+              f'- Pseudocode parallel workers: {decompiler_workers}',
               '- 全量函数索引（保留原始引用，不猜测调用方向）：`function_analysis/function_index.csv`',
               '- 二进制字符串索引：`function_analysis/string_index.csv`', '',
               '## 按功能分类的实现线索', ''
@@ -1318,6 +1505,7 @@ jobs:
           "$PYTHON" - "$APP_DIR" "$ANALYSIS_DIR" "$WORK_DIR" <<'PY'
           import csv, json, os, pathlib, re, shutil, subprocess, sys
           from collections import defaultdict
+          from concurrent.futures import ThreadPoolExecutor
 
           app, root, work = map(pathlib.Path, sys.argv[1:4])
           fa = root / 'function_analysis'
@@ -1468,11 +1656,11 @@ jobs:
               return documents
 
           def r2_function_bundle(binary, address, timeout=90):
-              # One radare2 process per function collects instructions, CFG, function metadata and local variables.
-              command = f'pdfj @ 0x{address:x}; agfj @ 0x{address:x}; afij @ 0x{address:x}; afvj @ 0x{address:x}'
+              # One targeted radare2 process per function; `af @ address` avoids repeating whole-binary `-A` analysis.
+              command = f'af @ 0x{address:x}; pdfj @ 0x{address:x}; agfj @ 0x{address:x}; afij @ 0x{address:x}; afvj @ 0x{address:x}'
               try:
                   proc = subprocess.run(
-                      ['r2', '-q', '-A', '-c', command, str(binary)],
+                      ['r2', '-q', '-c', command, str(binary)],
                       capture_output=True, text=True, errors='replace', timeout=timeout
                   )
                   docs = parse_json_documents(proc.stdout)
@@ -1520,9 +1708,8 @@ jobs:
           if detail_limit > 0:
               selected_rows = selected_rows[:detail_limit]
 
-          # Pass 1: obtain each selected function's disassembly and direct call targets.
-          cached = {}
-          edges, incoming, outgoing = [], defaultdict(list), defaultdict(list)
+          # Prepare one thin slice + function address per selected entry, then run independent radare2 analyses concurrently.
+          prepared_rows = []
           detail_errors = []
           for selected in selected_rows:
               binary_key = selected['_binary_key']
@@ -1535,14 +1722,67 @@ jobs:
                   detail_errors.append({
                       'binary': binary_rel, 'arch': selected.get('arch', arch_key),
                       'address': selected.get('address', ''), 'pdfj_exit_code': 1,
-                      'stderr': '无法准备对应架构的 Mach-O：源文件架构列表与目标架构不匹配，或 lipo 切片失败。'
+                      'stderr': '无法准备对应架构的 Mach-O：源文件架构列表与目标架构不匹配，或 LLVM lipo 切片失败。'
                   })
                   continue
               address = selected.get('address','')
               addr_int = as_int(address)
               if not addr_int:
                   continue
-              docs, pdf_rc, pdf_err = r2_function_bundle(thin, addr_int)
+              prepared_rows.append((selected, binary_key, arch_key, binary_rel, thin, addr_int))
+
+          def choose_detail_workers():
+              configured = int(os.environ.get('MAX_PARALLEL_FUNCTION_DETAILS', '0') or 0)
+              if configured > 0:
+                  return max(1, configured)
+              available_gb = 1
+              try:
+                  with open('/proc/meminfo', encoding='ascii') as stream:
+                      for line in stream:
+                          if line.startswith('MemAvailable:'):
+                              available_gb = max(1, int(line.split()[1]) // (1024 * 1024))
+                              break
+              except Exception:
+                  available_gb = max(1, (os.cpu_count() or 2) // 2)
+              try:
+                  limit_text = open('/sys/fs/cgroup/memory.max', encoding='ascii').read().strip()
+                  current_text = open('/sys/fs/cgroup/memory.current', encoding='ascii').read().strip()
+                  if limit_text != 'max':
+                      available_gb = min(available_gb, max(1, (int(limit_text) - int(current_text)) // (1024 ** 3)))
+              except Exception:
+                  pass
+              cpu_count = os.cpu_count() or 1
+              try:
+                  quota, period = open('/sys/fs/cgroup/cpu.max', encoding='ascii').read().split()[:2]
+                  if quota != 'max':
+                      cpu_count = min(cpu_count, max(1, (int(quota) + int(period) - 1) // int(period)))
+              except Exception:
+                  pass
+              # Targeted `af` analysis is lighter; budget about 2 GiB per concurrent process.
+              return max(1, min(cpu_count, available_gb // 2))
+
+          detail_workers = choose_detail_workers()
+          detail_results = {}
+          detail_batch_size = max(1, detail_workers * 2)
+          with ThreadPoolExecutor(max_workers=detail_workers) as detail_pool:
+              for batch_start in range(0, len(prepared_rows), detail_batch_size):
+                  batch = prepared_rows[batch_start:batch_start + detail_batch_size]
+                  outputs = list(detail_pool.map(lambda item: r2_function_bundle(item[4], item[5]), batch))
+                  for item, result in zip(batch, outputs):
+                      detail_results[id(item[0])] = (item, result)
+          print(f'[parallel] function-detail workers={detail_workers}; functions queued={len(prepared_rows)}')
+
+          # Pass 1: merge parallel results in original order to build deterministic call-graph edges.
+          cached = {}
+          edges, incoming, outgoing = [], defaultdict(list), defaultdict(list)
+          for selected in selected_rows:
+              result_entry = detail_results.get(id(selected))
+              if result_entry is None:
+                  continue
+              prepared, result = result_entry
+              _, binary_key, arch_key, binary_rel, thin, addr_int = prepared
+              address = selected.get('address','')
+              docs, pdf_rc, pdf_err = result
               pdf, cfg, function_meta, variable_meta = docs
               ops = extract_ops(pdf)
               cfg_nodes = []
@@ -1740,6 +1980,7 @@ jobs:
               '> 没有足够证据时明确标注，不用通用模板伪造实现。', '',
               '## Coverage', '',
               f'- Function detail files: {len(detail_rows)} (global detail limit: {("unlimited" if detail_limit == 0 else detail_limit)})',
+              f'- Function-detail parallel workers: {detail_workers}',
               f'- Direct call graph edges: {len(edges)}',
               f'- CFG blocks: {sum(x["cfg_block_count"] for x in detail_rows)}',
               f'- CFG edges: {sum(x["cfg_edge_count"] for x in detail_rows)}',
@@ -2124,7 +2365,7 @@ jobs:
           cat > "$ANALYSIS_DIR/runtime_ui/README_RUNTIME_CAPTURE.md" <<'MD'
           # Runtime UI capture (manual device session)
 
-          This GitHub workflow performs static analysis only. A GitHub-hosted macOS runner
+          This GitHub workflow performs static analysis only. The GitHub-hosted Ubuntu runner
           cannot automatically interact with your personal iPhone, so it cannot truthfully
           produce real page screenshots or a complete interaction flow by itself.
 
@@ -2176,7 +2417,7 @@ jobs:
               '## 2. UI 入口与界面定义',
               '- 启动 Storyboard / NIB / Scene 配置：`metadata/bundle_metadata.json`、`ui_analysis/ui_entry_points.md`',
               '- 编译 Storyboard / NIB 清单：`ui_analysis/ui_files_manifest.csv`',
-              '- NIB 对象信息（ibtool 可解析时）：`ui_analysis/interface_builder/`',
+              '- NIB 文件清单及 Linux 解码限制记录：`ui_analysis/interface_builder/`',
               '- 本地化界面文本：`ui_analysis/localized_text/`',
               '- UI 文件索引：`ui_analysis/localized_text_index.json`', '',
               '## 3. 页面与组件候选',
@@ -2208,7 +2449,7 @@ jobs:
               '- 功能映射索引：`feature_map.csv`',
               '- 全量 bundle / 文件 / SHA-256 清单：`bundle_audit/file_inventory.csv`、`bundle_audit/bundle_inventory.json`',
               '- 资源类型和文件清单：`resources/resource_type_summary.json`、`resources/resource_inventory.csv`',
-              '- 图标、图片文件及 Assets.car 已排除，不生成图像资源清单或目录元数据。',
+              '- 图标、图片文件、Assets.car，以及 .xcassets/.appiconset/.imageset 目录内的资源与目录元数据均已排除。',
               '- PrivacyInfo.xcprivacy：`bundle_audit/privacy_manifest_summary.json`',
               '- 代码签名和 entitlements：`signing/code_signature_audit.json`、`signing/entitlements.json`',
               '- Provisioning Profile 摘要：`signing/provisioning_profile_summary.json`',
@@ -2219,9 +2460,9 @@ jobs:
               '## 6. 动态 UI 检查',
               '- Frida 检查脚本：`runtime_ui/frida_ui_inspector.js`',
               '- 使用说明：`runtime_ui/README_RUNTIME_CAPTURE.md`',
-              '- GitHub 托管 Runner 不会自动连接个人 iPhone，因此本次静态工作流不会生成真实运行截图。', '',
+              '- Linux Runner 不会自动连接个人 iPhone，因此本次静态工作流不会生成真实运行截图。', '',
               '## 7. 数据范围与隐私处理',
-              '- 非图像资源清单记录路径、类型、大小和 SHA-256；图标、图片及 Assets.car 不纳入分析或报告。',
+              '- 非图像资源清单记录路径、类型、大小和 SHA-256；图标、图片、Assets.car 及 Asset Catalog 子目录均不纳入分析或报告。',
               '- URL 常量只输出 scheme、host 和经过清理的 path；query、fragment、userinfo 不会写入 URL 报告。',
               '- 疑似密钥只记录类型、所在二进制和地址，不输出候选值；仍应人工检查原始字符串索引。',
               '- 本工作流不抓取运行时网络流量，也不上传原始 IPA 或原始 Mach-O。', '',
@@ -2231,8 +2472,11 @@ jobs:
               '- 不能从 IPA 完整恢复原始源码、注释、变量名或服务端实现。',
               '- 按钮真实行为、页面状态和功能调用顺序，需要在可运行的授权设备/模拟环境中动态验证。',
               '- pdc 伪代码属于反编译近似结果；功能档案以函数地址、调用引用、字符串引用和指令级分支证据为依据。',
+              '- 性能优化：工具链缓存、每个架构只做一次全局 radare2 分析、逐函数使用 `af` 定点分析、Mach-O 魔数清单复用、按实际 CPU/RAM 自动并行。',
               '- 默认完整模式会逐一尝试所有已识别函数的 pdc 与详细指令分析；大型 IPA 仍可能达到 Runner 磁盘或内存限制。',
-              '- 任务超时设为 24 小时，必须使用已注册的 macOS self-hosted Runner；GitHub-hosted Runner 的单任务执行上限为 6 小时。',
+              '- Job 时间上限为 6 小时（360 分钟），使用 GitHub 托管的 Ubuntu 24.04；CPU、RAM 和临时磁盘空间由 GitHub 标准 Runner 提供。',
+              '- 标准 Runner 资源随仓库类型变化：公开仓库通常为 4 vCPU / 16 GB RAM，私有仓库通常为 2 vCPU / 8 GB RAM；请以当前 GitHub Runner 文档及运行日志为准。',
+              '- Linux 使用 ipsw、radare2、LLVM 和 OpenSSL；Apple codesign 的信任链/平台策略验证及 ibtool NIB 对象层级解码不在 Linux 等价能力范围内。',
               '- 调用图只包含反汇编中可解析到函数地址的直接调用；间接调用可能无法解析。',
               '- 分支指令只说明程序可能经过的控制流，不证明该分支在一次具体运行中已执行。',
               '- 工具无法恢复原始源码、注释、准确变量名或未包含在客户端 IPA 中的服务端实现。', '',
@@ -2264,5 +2508,5 @@ jobs:
           name: ios-app-deep-reverse-analysis
           path: .ipa-reverse-work/analysis/
           if-no-files-found: error
-          compression-level: 6
+          compression-level: 1
           retention-days: 14
